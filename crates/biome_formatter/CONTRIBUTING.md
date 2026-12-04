@@ -123,6 +123,14 @@ pub(crate) use biome_rowan::{AstNode, AstNodeList};
 
 Every generated formatter file starts with `use crate::prelude::*;`.
 
+#### Format traits
+
+In `lib.rs`, declare the `AsFormat` and `IntoFormat` traits that the generated code implements, together with the `FormattedIterExt` iterator extension:
+
+```rust
+biome_formatter::declare_format_traits!();
+```
+
 #### Comments
 
 In `comments.rs`, describe the comments of your language. The `CommentStyle` trait tells the formatter which comments are line comments and where to place each comment:
