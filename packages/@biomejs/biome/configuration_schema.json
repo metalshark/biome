@@ -3310,7 +3310,7 @@
 					"const": "cr"
 				},
 				{
-					"description": "Automatically use CRLF on Windows and LF on other platforms",
+					"description": "The platform's line ending (CRLF on Windows, LF elsewhere), not detected from the file",
 					"type": "string",
 					"const": "auto"
 				}

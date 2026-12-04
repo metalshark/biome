@@ -186,7 +186,7 @@ pub enum LineEnding {
     /// Carriage Return character only (\r), used very rarely
     Cr,
 
-    /// Automatically use CRLF on Windows and LF on other platforms
+    /// The platform's line ending (CRLF on Windows, LF elsewhere), not detected from the file
     Auto,
 }
 
@@ -2034,6 +2034,9 @@ where
 ///
 /// It returns a [Formatted] result with a range corresponding to the
 /// range of the input that was effectively overwritten by the formatter
+///
+/// Formats the closest ancestor for which [FormatLanguage::is_range_formatting_node] returns true,
+/// so it only suits languages whose nodes can be formatted independently of the rest of the file.
 pub fn format_range<Language: FormatLanguage>(
     root: &SyntaxNode<Language::SyntaxLanguage>,
     mut range: TextRange,
