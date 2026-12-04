@@ -8,7 +8,6 @@ mod grit;
 mod prelude;
 pub(crate) mod separated;
 mod trivia;
-mod verbatim;
 
 pub(crate) use crate::context::GritFormatContext;
 pub(crate) use crate::trivia::*;
@@ -23,7 +22,6 @@ use biome_grit_syntax::{GritLanguage, GritSyntaxNode};
 use comments::GritCommentStyle;
 
 use crate::prelude::*;
-use crate::verbatim::format_suppressed_node;
 use biome_rowan::{AstNode, TextRange};
 use context::GritFormatOptions;
 use cst::FormatGritSyntaxNode;

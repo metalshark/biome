@@ -4,9 +4,10 @@
 
 pub(crate) use crate::{
     AsFormat, FormatNodeRule, FormattedIterExt as _, GraphqlFormatContext, GraphqlFormatter,
-    IntoFormat, format_removed, verbatim::*,
+    IntoFormat, format_removed,
 };
 pub(crate) use biome_formatter::rowan::prelude::*;
+pub(crate) use biome_formatter::verbatim::*;
 pub(crate) use biome_rowan::{
     AstNode as _, AstNodeList as _, AstNodeSlotMap as _, AstSeparatedList as _,
 };

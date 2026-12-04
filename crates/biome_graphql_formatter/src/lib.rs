@@ -8,7 +8,6 @@ mod graphql;
 mod prelude;
 mod trivia;
 mod utils;
-mod verbatim;
 
 use crate::comments::GraphqlCommentStyle;
 pub(crate) use crate::context::GraphqlFormatContext;

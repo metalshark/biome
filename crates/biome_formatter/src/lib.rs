@@ -50,6 +50,8 @@ pub mod token;
 mod token_case;
 #[cfg(feature = "rowan")]
 pub mod trivia;
+#[cfg(feature = "rowan")]
+pub mod verbatim;
 
 use crate::formatter::Formatter;
 use crate::group_id::UniqueGroupIdBuilder;

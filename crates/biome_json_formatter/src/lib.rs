@@ -8,19 +8,18 @@ mod json;
 mod prelude;
 mod separated;
 mod trivia;
-mod verbatim;
 
 use crate::comments::JsonCommentStyle;
 pub(crate) use crate::context::JsonFormatContext;
 use crate::context::JsonFormatOptions;
 use crate::cst::FormatJsonSyntaxNode;
 pub(crate) use crate::trivia::*;
-use crate::verbatim::{format_bogus_node, format_suppressed_node};
 use biome_formatter::Formatted;
 use biome_formatter::comments::Comments;
 use biome_formatter::rowan::Printed;
 use biome_formatter::rowan::prelude::*;
 use biome_formatter::trivia::{FormatToken, format_skipped_token_trivia};
+use biome_formatter::verbatim::{format_bogus_node, format_suppressed_node};
 use biome_formatter::{
     CstFormatContext, FormatContext, FormatLanguage, FormatOwnedWithRule, FormatRefWithRule,
     TransformSourceMap, write,

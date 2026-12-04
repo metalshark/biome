@@ -1,17 +1,16 @@
-use crate::context::GraphqlFormatContext;
-use biome_formatter::format_element::tag::VerbatimKind;
-use biome_formatter::formatter::Formatter;
-use biome_formatter::rowan::FormatElement;
-use biome_formatter::rowan::prelude::{Tag, text};
-use biome_formatter::trivia::{
-    format_leading_comments_from_slice, format_trailing_comments_from_slice,
+//! Builders that print a syntax node as it's written in the source, for bogus nodes, suppressed
+//! nodes, and nodes that fail to format.
+
+use crate::format_element::tag::VerbatimKind;
+use crate::formatter::Formatter;
+use crate::prelude::text;
+use crate::rowan::{FormatElement, Tag};
+use crate::trivia::{format_leading_comments_from_slice, format_trailing_comments_from_slice};
+use crate::{
+    Buffer, CstFormatContext, Format, FormatError, FormatResult, FormatWithRule, LINE_TERMINATORS,
+    normalize_newlines, write,
 };
-use biome_formatter::{
-    Buffer, CstFormatContext, Format, FormatContext, FormatError, FormatResult, FormatWithRule,
-    LINE_TERMINATORS, normalize_newlines,
-};
-use biome_graphql_syntax::{GraphqlLanguage, GraphqlSyntaxNode};
-use biome_rowan::{AstNode, Direction, SyntaxElement, TextRange};
+use biome_rowan::{AstNode, Direction, Language, SyntaxElement, SyntaxNode, TextRange};
 
 /// "Formats" a node according to its original formatting in the source text. Being able to format
 /// a node "as is" is useful if a node contains syntax errors. Formatting a node with syntax errors
@@ -23,26 +22,47 @@ use biome_rowan::{AstNode, Direction, SyntaxElement, TextRange};
 ///
 /// These nodes and tokens get tracked as [VerbatimKind::Verbatim], useful to understand
 /// if these nodes still need to have their own implementation.
-#[expect(unused)]
-pub fn format_graphql_verbatim_node(node: &GraphqlSyntaxNode) -> FormatGraphqlVerbatimNode<'_> {
-    FormatGraphqlVerbatimNode {
+pub fn format_verbatim_node<L: Language>(node: &SyntaxNode<L>) -> FormatVerbatimNode<'_, L> {
+    FormatVerbatimNode {
         node,
         kind: VerbatimKind::Verbatim {
             length: node.text_range_with_trivia().len(),
         },
-        format_comments: true,
     }
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub struct FormatGraphqlVerbatimNode<'node> {
-    node: &'node GraphqlSyntaxNode,
-    kind: VerbatimKind,
-    format_comments: bool,
+/// Formats bogus nodes. The difference between this method and [format_verbatim_node] is that
+/// this method doesn't track nodes/tokens as [VerbatimKind::Verbatim]. They are just printed as
+/// they are.
+pub fn format_bogus_node<L: Language>(node: &SyntaxNode<L>) -> FormatVerbatimNode<'_, L> {
+    FormatVerbatimNode {
+        node,
+        kind: VerbatimKind::Bogus,
+    }
 }
 
-impl Format<GraphqlFormatContext> for FormatGraphqlVerbatimNode<'_> {
-    fn fmt(&self, f: &mut Formatter<GraphqlFormatContext>) -> FormatResult<()> {
+/// Formats a node that has a formatter suppression comment applied to it.
+pub fn format_suppressed_node<L: Language>(node: &SyntaxNode<L>) -> FormatVerbatimNode<'_, L> {
+    FormatVerbatimNode {
+        node,
+        kind: VerbatimKind::Suppressed,
+    }
+}
+
+/// Prints a node as it is written in the source document. Created by [format_verbatim_node],
+/// [format_bogus_node], and [format_suppressed_node].
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct FormatVerbatimNode<'node, L: Language> {
+    node: &'node SyntaxNode<L>,
+    kind: VerbatimKind,
+}
+
+impl<L, Context> Format<Context> for FormatVerbatimNode<'_, L>
+where
+    L: Language,
+    Context: CstFormatContext<Language = L>,
+{
+    fn fmt(&self, f: &mut Formatter<Context>) -> FormatResult<()> {
         fn source_range<Context>(f: &Formatter<Context>, range: TextRange) -> TextRange
         where
             Context: CstFormatContext,
@@ -89,26 +109,24 @@ impl Format<GraphqlFormatContext> for FormatGraphqlVerbatimNode<'_> {
         f.write_element(FormatElement::Tag(Tag::StartVerbatim(self.kind)))?;
 
         // Format all leading comments that are outside of the node's source range.
-        if self.format_comments {
-            let comments = f.context().comments().clone();
+        let comments = f.context().comments().clone();
 
-            let leading_comments = comments.leading_comments(self.node);
+        let leading_comments = comments.leading_comments(self.node);
 
-            let outside_trimmed_range = leading_comments.partition_point(|comment| {
-                comment.piece().text_range().end() <= verbatim_source_range.start()
-            });
+        let outside_trimmed_range = leading_comments.partition_point(|comment| {
+            comment.piece().text_range().end() <= verbatim_source_range.start()
+        });
 
-            let (outside_trimmed_range, in_trimmed_range) =
-                leading_comments.split_at(outside_trimmed_range);
+        let (outside_trimmed_range, in_trimmed_range) =
+            leading_comments.split_at(outside_trimmed_range);
 
-            biome_formatter::write!(
-                f,
-                [format_leading_comments_from_slice(outside_trimmed_range)]
-            )?;
+        write!(
+            f,
+            [format_leading_comments_from_slice(outside_trimmed_range)]
+        )?;
 
-            for comment in in_trimmed_range {
-                comment.mark_formatted();
-            }
+        for comment in in_trimmed_range {
+            comment.mark_formatted();
         }
 
         // Find the first skipped token trivia, if any, and include it in the verbatim range because
@@ -151,48 +169,25 @@ impl Format<GraphqlFormatContext> for FormatGraphqlVerbatimNode<'_> {
         }
 
         // Format all trailing comments that are outside of the trimmed range.
-        if self.format_comments {
-            let comments = f.context().comments().clone();
+        let trailing_comments = comments.trailing_comments(self.node);
 
-            let trailing_comments = comments.trailing_comments(self.node);
+        let outside_trimmed_range_start = trailing_comments.partition_point(|comment| {
+            source_range(f, comment.piece().text_range()).end() <= verbatim_source_range.end()
+        });
 
-            let outside_trimmed_range_start = trailing_comments.partition_point(|comment| {
-                source_range(f, comment.piece().text_range()).end() <= verbatim_source_range.end()
-            });
+        let (in_trimmed_range, outside_trimmed_range) =
+            trailing_comments.split_at(outside_trimmed_range_start);
 
-            let (in_trimmed_range, outside_trimmed_range) =
-                trailing_comments.split_at(outside_trimmed_range_start);
-
-            for comment in in_trimmed_range {
-                comment.mark_formatted();
-            }
-
-            biome_formatter::write!(
-                f,
-                [format_trailing_comments_from_slice(outside_trimmed_range)]
-            )?;
+        for comment in in_trimmed_range {
+            comment.mark_formatted();
         }
 
+        write!(
+            f,
+            [format_trailing_comments_from_slice(outside_trimmed_range)]
+        )?;
+
         f.write_element(FormatElement::Tag(Tag::EndVerbatim))
-    }
-}
-
-/// Formats bogus nodes. The difference between this method  and `format_verbatim` is that this method
-/// doesn't track nodes/tokens as [VerbatimKind::Verbatim]. They are just printed as they are.
-pub fn format_bogus_node(node: &GraphqlSyntaxNode) -> FormatGraphqlVerbatimNode<'_> {
-    FormatGraphqlVerbatimNode {
-        node,
-        kind: VerbatimKind::Bogus,
-        format_comments: true,
-    }
-}
-
-/// Format a node having formatter suppression comment applied to it
-pub fn format_suppressed_node(node: &GraphqlSyntaxNode) -> FormatGraphqlVerbatimNode<'_> {
-    FormatGraphqlVerbatimNode {
-        node,
-        kind: VerbatimKind::Suppressed,
-        format_comments: true,
     }
 }
 
@@ -208,12 +203,13 @@ pub struct FormatNodeOrVerbatim<F> {
     inner: F,
 }
 
-impl<F, Item> Format<GraphqlFormatContext> for FormatNodeOrVerbatim<F>
+impl<F, Item, Context> Format<Context> for FormatNodeOrVerbatim<F>
 where
-    F: FormatWithRule<GraphqlFormatContext, Item = Item>,
-    Item: AstNode<Language = GraphqlLanguage>,
+    F: FormatWithRule<Context, Item = Item>,
+    Item: AstNode<Language = Context::Language>,
+    Context: CstFormatContext,
 {
-    fn fmt(&self, f: &mut Formatter<GraphqlFormatContext>) -> FormatResult<()> {
+    fn fmt(&self, f: &mut Formatter<Context>) -> FormatResult<()> {
         let snapshot = Formatter::state_snapshot(f);
 
         match self.inner.fmt(f) {

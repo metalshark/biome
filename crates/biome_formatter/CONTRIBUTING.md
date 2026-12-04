@@ -96,7 +96,6 @@ crates/biome_<language>_formatter/src/
 ├── comments.rs            # Comment handling (you create this file)
 ├── cst.rs                 # Rule that formats any syntax node (you create this file)
 ├── prelude.rs             # Imports shared by all formatter files (you create this file)
-├── verbatim.rs            # Helpers that print nodes as written (you create this file)
 ├── <language>/            # One formatter file per node (generated)
 │   ├── statements/
 │   ├── expressions/
@@ -114,14 +113,13 @@ At this point, the workspace doesn't compile. The following types connect the ge
 In `prelude.rs`, re-export the rowan prelude together with the types of your crate:
 
 ```rust
-pub(crate) use crate::{
-    AsFormat, FormatNodeRule, FormattedIterExt, HtmlFormatContext, HtmlFormatter, verbatim::*,
-};
+pub(crate) use crate::{AsFormat, FormatNodeRule, FormattedIterExt, HtmlFormatContext, HtmlFormatter};
 pub(crate) use biome_formatter::rowan::prelude::*;
+pub(crate) use biome_formatter::verbatim::*;
 pub(crate) use biome_rowan::{AstNode, AstNodeList};
 ```
 
-Every generated formatter file starts with `use crate::prelude::*;`.
+Every generated formatter file starts with `use crate::prelude::*;`. `biome_formatter::verbatim` prints nodes as they're written; write your own `verbatim.rs` only if your language needs different behavior.
 
 #### Format traits
 
