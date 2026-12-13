@@ -1486,7 +1486,8 @@ export interface OverridePattern {
 	yaml?: YamlConfiguration;
 }
 /**
- * Configuration for one GritQL plugin.
+ * Configuration for one plugin: a rule plugin (GritQL or JavaScript), or a
+ * language plugin when the path ends in `.wasm`.
  *
  * Can be either a path or package name string, or an object with options:
  *
@@ -1834,11 +1835,40 @@ export interface OverrideLinterConfiguration {
  */
 export interface PluginWithOptions {
 	/**
+	 * Turns the assist actions of a language plugin on or off.
+	 */
+	assist?: PluginToolSwitch;
+	/**
+	 * The SHA-256 of a language plugin module, in hexadecimal. When set,
+	 * Biome refuses to load a module whose contents don't match.
+	 */
+	checksum?: string;
+	/**
+	 * Turns formatting with a language plugin on or off.
+	 */
+	formatter?: PluginToolSwitch;
+	/**
 	 * A list of glob patterns selecting files on which the plugin can run. Include a positive
 	 * pattern before exclusions such as `!**\/*.test.ts`. If omitted, the plugin runs on every
 	 * supported file processed by the linter. An empty list matches no files.
 	 */
 	includes?: NormalizedGlob[];
+	/**
+	 * Switches for the languages of a language plugin, keyed by language
+	 * identifier. Any language the plugin provides can be named, its main
+	 * language included. A switch set here takes precedence over the one of
+	 * the whole plugin for files of that language.
+	 */
+	languages?: Record<string, PluginLanguageSwitches>;
+	/**
+	 * Turns linting with a language plugin on or off.
+	 */
+	linter?: PluginToolSwitch;
+	/**
+	 * The options of a language plugin, passed to it unchanged. They are the
+	 * same map the plugin reads from its section of a dprint configuration.
+	 */
+	options?: Record<string, any>;
 	/**
 	 * The path or installed package name.
 	 */
@@ -6413,6 +6443,35 @@ export interface Suspicious {
  * globstars, or consecutive globstars.
  */
 export type Glob = string;
+/**
+ * A switch for one tool of a language plugin.
+ */
+export interface PluginToolSwitch {
+	/**
+	 * Whether the tool runs on files of the plugin's language. Takes
+	 * precedence over the top-level `enabled` of the tool, and an override
+	 * that sets `enabled` takes precedence over it. When unset, the
+	 * top-level setting applies.
+	 */
+	enabled?: boolean;
+}
+/**
+ * The switches for one language of a language plugin.
+ */
+export interface PluginLanguageSwitches {
+	/**
+	 * Turns the assist actions on files of the language on or off.
+	 */
+	assist?: PluginToolSwitch;
+	/**
+	 * Turns formatting of the language on or off.
+	 */
+	formatter?: PluginToolSwitch;
+	/**
+	 * Turns linting of the language on or off.
+	 */
+	linter?: PluginToolSwitch;
+}
 export type PluginResolvePath = "project" | "config";
 export type RuleAssistPlainConfiguration = "off" | "on";
 export interface RuleAssistWithNoDuplicateClassesOptions {

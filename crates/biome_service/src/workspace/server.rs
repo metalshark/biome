@@ -2101,6 +2101,22 @@ impl WorkspaceServerWithDb<'_> {
         let plugin_cache = PluginCache::default();
 
         for plugin_config in plugins.iter() {
+            if plugin_config.is_language_plugin() {
+                diagnostics.push(PluginDiagnostic::unsupported_rule_format(
+                    biome_console::markup! {
+                        "The plugin "<Emphasis>{plugin_config.path()}</Emphasis>" is a language plugin. Language plugins need a build of Biome with the experimental language plugin feature."
+                    },
+                ));
+                continue;
+            }
+            if plugin_config.has_language_fields() {
+                diagnostics.push(PluginDiagnostic::unsupported_rule_format(
+                    biome_console::markup! {
+                        "The plugin "<Emphasis>{plugin_config.path()}</Emphasis>" sets \"checksum\", \"formatter\", \"linter\", \"assist\", \"languages\" or \"options\", which only language plugins (.wasm) accept."
+                    },
+                ));
+                continue;
+            }
             let plugin_path = plugin_config.path();
             let includes = plugin_config.includes();
             match BiomePlugin::load_with_package_specifier(

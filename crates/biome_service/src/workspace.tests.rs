@@ -1174,6 +1174,7 @@ fn correctly_scope_plugin_with_includes() {
                         ]),
                         resolution_kind: None,
                         resolved_package_specifier: None,
+                        ..Default::default()
                     },
                 )])),
                 ..Default::default()
@@ -1562,4 +1563,68 @@ export const squash = function squash() {};
     let result = workspace.get_module_graph(GetModuleGraphParams {}).unwrap();
 
     assert_debug_snapshot!(result)
+}
+
+fn update_settings_with_plugin(
+    fs: MemoryFileSystem,
+    plugin: PluginConfiguration,
+) -> Result<(), WorkspaceError> {
+    let workspace = server(Arc::new(fs), None);
+    let OpenProjectResult { project_key } = workspace
+        .open_project(OpenProjectParams {
+            path: Utf8PathBuf::from("/project").into(),
+            open_uninitialized: true,
+        })
+        .unwrap();
+    workspace
+        .update_settings(UpdateSettingsParams {
+            project_key,
+            configuration: Configuration {
+                plugins: Some(Plugins(vec![plugin])),
+                ..Default::default()
+            },
+            workspace_directory: Some(BiomePath::new("/project")),
+            extended_configurations: Default::default(),
+            module_graph_resolution_kind: ModuleGraphResolutionKind::None,
+        })
+        .map(drop)
+}
+
+#[test]
+fn language_plugins_need_the_feature() {
+    let fs = MemoryFileSystem::default();
+    fs.insert(Utf8PathBuf::from("/project/plugin.wasm"), b"\0asm".to_vec());
+
+    let error =
+        update_settings_with_plugin(fs, PluginConfiguration::Path("./plugin.wasm".to_string()))
+            .unwrap_err();
+
+    assert!(
+        format!("{error:?}").contains("experimental language plugin feature"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn rule_plugins_refuse_language_plugin_fields() {
+    let fs = MemoryFileSystem::default();
+    fs.insert(
+        Utf8PathBuf::from("/project/plugin.grit"),
+        b"`foo` where { register_diagnostic(span = $foo, message = \"x\") }".to_vec(),
+    );
+
+    let error = update_settings_with_plugin(
+        fs,
+        PluginConfiguration::PathWithOptions(biome_plugin_loader::PluginWithOptions {
+            path: "./plugin.grit".to_string(),
+            options: Some(serde_json::json!({ "indentWidth": 2 })),
+            ..Default::default()
+        }),
+    )
+    .unwrap_err();
+
+    assert!(
+        format!("{error:?}").contains("only language plugins (.wasm) accept"),
+        "{error:?}"
+    );
 }

@@ -34,6 +34,11 @@ impl PluginCache {
 
         let map = self.0.pin();
         for plugin_config in plugin_configs.iter() {
+            // Language plugins are loaded by the service, not as analyzer
+            // plugins.
+            if plugin_config.is_language_plugin() {
+                continue;
+            }
             if seen.contains(&plugin_config) {
                 continue;
             }

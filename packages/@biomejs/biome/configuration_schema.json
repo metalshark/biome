@@ -12971,7 +12971,7 @@
 			"additionalProperties": false
 		},
 		"PluginConfiguration": {
-			"description": "Configuration for one GritQL plugin.\n\nCan be either a path or package name string, or an object with options:\n\n```json\n{\n  \"plugins\": [\n    \"simple-plugin.grit\",\n    \"@scope/biome-plugin\",\n    { \"path\": \"scoped-plugin.grit\", \"includes\": [\"src/**/*.ts\"] },\n    { \"path\": \"./local-plugin.grit\", \"includes\": [\"src/**/*.ts\"], \"resolutionKind\": \"config\" }\n  ]\n}\n```",
+			"description": "Configuration for one plugin: a rule plugin (GritQL or JavaScript), or a\nlanguage plugin when the path ends in `.wasm`.\n\nCan be either a path or package name string, or an object with options:\n\n```json\n{\n  \"plugins\": [\n    \"simple-plugin.grit\",\n    \"@scope/biome-plugin\",\n    { \"path\": \"scoped-plugin.grit\", \"includes\": [\"src/**/*.ts\"] },\n    { \"path\": \"./local-plugin.grit\", \"includes\": [\"src/**/*.ts\"], \"resolutionKind\": \"config\" }\n  ]\n}\n```",
 			"anyOf": [
 				{
 					"description": "A path or installed package name.",
@@ -12982,6 +12982,25 @@
 					"$ref": "#/$defs/PluginWithOptions"
 				}
 			]
+		},
+		"PluginLanguageSwitches": {
+			"description": "The switches for one language of a language plugin.",
+			"type": "object",
+			"properties": {
+				"assist": {
+					"description": "Turns the assist actions on files of the language on or off.",
+					"anyOf": [{ "$ref": "#/$defs/PluginToolSwitch" }, { "type": "null" }]
+				},
+				"formatter": {
+					"description": "Turns formatting of the language on or off.",
+					"anyOf": [{ "$ref": "#/$defs/PluginToolSwitch" }, { "type": "null" }]
+				},
+				"linter": {
+					"description": "Turns linting of the language on or off.",
+					"anyOf": [{ "$ref": "#/$defs/PluginToolSwitch" }, { "type": "null" }]
+				}
+			},
+			"additionalProperties": false
 		},
 		"PluginResolvePath": {
 			"oneOf": [
@@ -12997,14 +13016,51 @@
 				}
 			]
 		},
+		"PluginToolSwitch": {
+			"description": "A switch for one tool of a language plugin.",
+			"type": "object",
+			"properties": {
+				"enabled": {
+					"description": "Whether the tool runs on files of the plugin's language. Takes\nprecedence over the top-level `enabled` of the tool, and an override\nthat sets `enabled` takes precedence over it. When unset, the\ntop-level setting applies.",
+					"type": ["boolean", "null"]
+				}
+			},
+			"additionalProperties": false
+		},
 		"PluginWithOptions": {
 			"description": "Plugin reference with additional options.",
 			"type": "object",
 			"properties": {
+				"assist": {
+					"description": "Turns the assist actions of a language plugin on or off.",
+					"anyOf": [{ "$ref": "#/$defs/PluginToolSwitch" }, { "type": "null" }]
+				},
+				"checksum": {
+					"description": "The SHA-256 of a language plugin module, in hexadecimal. When set,\nBiome refuses to load a module whose contents don't match.",
+					"type": ["string", "null"]
+				},
+				"formatter": {
+					"description": "Turns formatting with a language plugin on or off.",
+					"anyOf": [{ "$ref": "#/$defs/PluginToolSwitch" }, { "type": "null" }]
+				},
 				"includes": {
 					"description": "A list of glob patterns selecting files on which the plugin can run. Include a positive\npattern before exclusions such as `!**/*.test.ts`. If omitted, the plugin runs on every\nsupported file processed by the linter. An empty list matches no files.",
 					"type": ["array", "null"],
 					"items": { "$ref": "#/$defs/NormalizedGlob" }
+				},
+				"languages": {
+					"description": "Switches for the languages of a language plugin, keyed by language\nidentifier. Any language the plugin provides can be named, its main\nlanguage included. A switch set here takes precedence over the one of\nthe whole plugin for files of that language.",
+					"type": ["object", "null"],
+					"additionalProperties": { "$ref": "#/$defs/PluginLanguageSwitches" }
+				},
+				"linter": {
+					"description": "Turns linting with a language plugin on or off.",
+					"anyOf": [{ "$ref": "#/$defs/PluginToolSwitch" }, { "type": "null" }]
+				},
+				"options": {
+					"description": "The options of a language plugin, passed to it unchanged. They are the\nsame map the plugin reads from its section of a dprint configuration.",
+					"type": ["object", "null"],
+					"additionalProperties": true
 				},
 				"path": {
 					"description": "The path or installed package name.",

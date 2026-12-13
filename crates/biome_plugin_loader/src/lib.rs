@@ -2,6 +2,7 @@
 
 mod analyzer_grit_plugin;
 mod diagnostics;
+mod language_plugin;
 mod plugin_cache;
 
 #[cfg(test)]
@@ -19,7 +20,8 @@ pub use analyzer_js_plugin::AnalyzerJsPlugin;
 
 pub use analyzer_grit_plugin::AnalyzerGritPlugin;
 pub use configuration::*;
-pub use diagnostics::PluginDiagnostic;
+pub use diagnostics::{OptionIssue, PluginDiagnostic};
+pub use language_plugin::*;
 pub use plugin_cache::*;
 
 use std::sync::Arc;
@@ -189,6 +191,12 @@ pub fn resolve_plugin(
             .then_some(plugin_path)
     });
     let plugin_path = resolve_plugin_path(fs, base_path, plugin_path)?;
+
+    if is_language_plugin_path(plugin_path.as_str()) {
+        return Err(PluginDiagnostic::unsupported_rule_format(markup!(
+            "The plugin "<Emphasis>{plugin_path.as_str()}</Emphasis>" is a language plugin, not a rule plugin."
+        )));
+    }
 
     if plugin_path.extension() == Some("grit") && !fs.path_is_dir(&plugin_path) {
         validate_plugin_file(fs, &plugin_path)?;
@@ -577,7 +585,7 @@ fn validate_rule_selection(selection: &str) -> Result<(), PluginDiagnostic> {
     Ok(())
 }
 
-fn resolve_plugin_path(
+pub(crate) fn resolve_plugin_path(
     fs: &dyn FsWithResolverProxy,
     base_path: &Utf8Path,
     plugin_path: &str,
@@ -588,12 +596,28 @@ fn resolve_plugin_path(
     {
         Ok(normalize_path(plugin_path))
     } else if is_package_plugin_specifier(fs, plugin_path.as_str(), base_path) {
-        let (package_name, _) = package_specifier_parts(plugin_path.as_str()).map_err(|error| {
-            PluginDiagnostic::cant_resolve_package(plugin_path.as_str(), base_path, error)
-        })?;
-        resolve_package_manifest(fs, base_path, package_name)
+        resolve_package_plugin(fs, base_path, plugin_path.as_str())
     } else {
         Ok(normalize_path(&base_path.join(plugin_path)))
+    }
+}
+
+/// Resolves the package specifier `specifier` from `base_path`. A language
+/// plugin module such as `some-package/plugin.wasm` is a file inside the
+/// installed package; any other specifier names the package's Biome manifest.
+pub(crate) fn resolve_package_plugin(
+    fs: &dyn FsWithResolverProxy,
+    base_path: &Utf8Path,
+    specifier: &str,
+) -> Result<Utf8PathBuf, PluginDiagnostic> {
+    let cant_resolve = |error| PluginDiagnostic::cant_resolve_package(specifier, base_path, error);
+    let (package_name, subpath) = package_specifier_parts(specifier).map_err(cant_resolve)?;
+    if is_language_plugin_path(specifier) {
+        let package_root =
+            resolve_package_root(package_name, base_path, fs).map_err(cant_resolve)?;
+        Ok(normalize_path(&package_root.join(subpath)))
+    } else {
+        resolve_package_manifest(fs, base_path, package_name)
     }
 }
 
@@ -820,6 +844,39 @@ mod test {
         let (plugin, _) = BiomePlugin::load(fs, "./my-plugin", Utf8Path::new("/"), None)
             .expect("Couldn't load plugin");
         assert_eq!(plugin.analyzer_plugins.len(), 1);
+    }
+
+    #[test]
+    fn resolve_plugin_reports_a_module_inside_a_package_as_a_language_plugin() {
+        let fs = MemoryFileSystem::default();
+        fs.insert(
+            "/project/node_modules/some-lang/package.json".into(),
+            r#"{ "name": "some-lang" }"#,
+        );
+        fs.insert(
+            "/project/node_modules/some-lang/biome-manifest.jsonc".into(),
+            r#"{ "version": 1 }"#,
+        );
+        fs.insert(
+            "/project/node_modules/some-lang/plugin.wasm".into(),
+            b"\0asm".to_vec(),
+        );
+
+        let Err(PluginDiagnostic::UnsupportedRuleFormat(error)) = resolve_plugin(
+            &fs,
+            "some-lang/plugin.wasm",
+            Utf8Path::new("/project"),
+            None,
+        ) else {
+            panic!("a language plugin module must not resolve as a rule plugin");
+        };
+        assert!(
+            error
+                .message
+                .to_string()
+                .contains("/project/node_modules/some-lang/plugin.wasm"),
+            "{error:?}"
+        );
     }
 
     #[test]

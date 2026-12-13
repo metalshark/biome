@@ -369,6 +369,9 @@ pub trait File {
     /// Read the content of the file into `buffer`
     fn read_to_string(&mut self, buffer: &mut String) -> io::Result<()>;
 
+    /// Append the full file to the buffer, including bytes that are not UTF-8.
+    fn read_bytes(&mut self, buffer: &mut Vec<u8>) -> io::Result<()>;
+
     /// Overwrite the content of the file with the provided bytes
     ///
     /// This will write to the associated memory buffer, as well as flush the

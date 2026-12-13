@@ -309,6 +309,17 @@ impl File for MemoryFile {
         Ok(())
     }
 
+    fn read_bytes(&mut self, buffer: &mut Vec<u8>) -> io::Result<()> {
+        if !self.can_read {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "this file wasn't open with read access",
+            ));
+        }
+        buffer.extend_from_slice(&self.inner);
+        Ok(())
+    }
+
     fn set_content(&mut self, content: &[u8]) -> io::Result<()> {
         if !self.can_write {
             return Err(io::Error::new(
@@ -502,6 +513,21 @@ mod tests {
             .expect("the file should be read without error");
 
         assert_eq!(buffer, content_2);
+    }
+
+    #[test]
+    fn file_read_bytes_rewinds_and_appends() {
+        let fs = MemoryFileSystem::default();
+        let path = Utf8Path::new("module.wasm");
+        fs.insert(path.into(), b"\0asm\xff".to_vec());
+        let mut file = fs
+            .open_with_options(path, OpenOptions::default().read(true))
+            .expect("the file should exist in the memory file system");
+
+        let mut buffer = Vec::new();
+        file.read_bytes(&mut buffer).unwrap();
+        file.read_bytes(&mut buffer).unwrap();
+        assert_eq!(buffer, b"\0asm\xff\0asm\xff");
     }
 
     #[test]

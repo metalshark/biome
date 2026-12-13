@@ -1,4 +1,4 @@
-use std::fmt::{Debug, Formatter};
+use std::fmt::{Debug, Formatter, Write};
 use std::io;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use biome_console::fmt::Display;
 use biome_console::markup;
 use biome_deserialize::DeserializationDiagnostic;
-use biome_diagnostics::{Advices, Diagnostic, Error, LogCategory, MessageAndDescription, Visit};
+use biome_diagnostics::{
+    Advices, Diagnostic, Error, LogCategory, MessageAndDescription, Severity, Visit,
+};
 use biome_fs::{FileSystemDiagnostic, ManifestName};
 use biome_grit_patterns::CompileError;
 use biome_resolver::{ResolveError, ResolveErrorDiagnostic};
@@ -39,6 +41,9 @@ pub enum PluginDiagnostic {
 
     /// When plugin is requested but not loaded
     NotLoaded(NotLoaded),
+
+    /// A problem a language plugin found in its own options.
+    OptionIssue(OptionIssue),
 }
 
 impl From<CompileError> for PluginDiagnostic {
@@ -198,6 +203,62 @@ impl PluginDiagnostic {
                 .to_owned(),
             ),
         })
+    }
+}
+
+/// A problem a language plugin found in its options, such as an unknown key,
+/// with the severity the plugin gave it. The hint and the accepted keys are
+/// part of the message, because a load that fails prints only messages.
+#[derive(Debug, Serialize, Deserialize, Diagnostic)]
+#[diagnostic(category = "plugin")]
+pub struct OptionIssue {
+    #[message]
+    #[description]
+    message: MessageAndDescription,
+    #[severity]
+    severity: Severity,
+}
+
+impl OptionIssue {
+    /// Creates the issue of the plugin at `plugin` about the value at `path`,
+    /// the key segments from the root of its options.
+    pub fn new(
+        plugin: &str,
+        path: &[String],
+        severity: Severity,
+        message: &str,
+        hint: Option<&str>,
+        known_keys: &[String],
+    ) -> Self {
+        let mut location = String::from("options");
+        for segment in path {
+            if segment.is_empty() || segment.contains(['.', '"']) {
+                let _ = write!(location, ".{segment:?}");
+            } else {
+                location.push('.');
+                location.push_str(segment);
+            }
+        }
+        let mut message = format!("The language plugin {plugin} reports at {location}: {message}");
+        // The hint and the keys follow as sentences of their own.
+        if !message.ends_with(['.', '!', '?']) {
+            message.push('.');
+        }
+        if let Some(hint) = hint {
+            message.push(' ');
+            message.push_str(hint);
+        }
+        if !known_keys.is_empty() {
+            let _ = write!(
+                message,
+                " The accepted keys are: {}.",
+                known_keys.join(", ")
+            );
+        }
+        Self {
+            message: message.into(),
+            severity,
+        }
     }
 }
 
@@ -372,5 +433,30 @@ mod test {
             deserialize_from_json_str::<BiomeManifest>(content, JsonParserOptions::default(), "")
                 .into_deserialized()
                 .unwrap_or_default();
+    }
+
+    #[test]
+    fn option_issue_names_the_path_and_the_accepted_keys() {
+        use super::OptionIssue;
+        use biome_diagnostics::Severity;
+
+        let issue = OptionIssue::new(
+            "plugin.wasm",
+            &["linter".into(), "a.b".into(), String::new()],
+            Severity::Warning,
+            "Unknown key.",
+            Some("Check the spelling."),
+            &["one".into(), "two".into()],
+        );
+        assert_eq!(
+            issue.message.to_string(),
+            r#"The language plugin plugin.wasm reports at options.linter."a.b"."": Unknown key. Check the spelling. The accepted keys are: one, two."#
+        );
+
+        let root = OptionIssue::new("p", &[], Severity::Error, "Bad", None, &["a".into()]);
+        assert_eq!(
+            root.message.to_string(),
+            "The language plugin p reports at options: Bad. The accepted keys are: a."
+        );
     }
 }

@@ -183,6 +183,12 @@ impl File for OsFile {
         Ok(())
     }
 
+    fn read_bytes(&mut self, buffer: &mut Vec<u8>) -> io::Result<()> {
+        self.inner.rewind()?;
+        self.inner.read_to_end(buffer)?;
+        Ok(())
+    }
+
     #[instrument(level = "debug")]
     fn set_content(&mut self, content: &[u8]) -> io::Result<()> {
         // Truncate the file
@@ -860,6 +866,26 @@ impl TemporaryFs {
         }
 
         fs
+    }
+}
+
+#[cfg(test)]
+mod read_bytes_tests {
+    use crate::{FileSystem, OpenOptions, TemporaryFs};
+
+    #[test]
+    fn read_bytes_rewinds_and_appends() {
+        let mut temporary = TemporaryFs::new("read_bytes_rewinds_and_appends");
+        let path = temporary.create_file("module.wasm", "abcdef");
+        let fs = temporary.create_os();
+        let mut file = fs
+            .open_with_options(&path, OpenOptions::default().read(true))
+            .unwrap();
+
+        let mut buffer = Vec::new();
+        file.read_bytes(&mut buffer).unwrap();
+        file.read_bytes(&mut buffer).unwrap();
+        assert_eq!(buffer, b"abcdefabcdef");
     }
 }
 

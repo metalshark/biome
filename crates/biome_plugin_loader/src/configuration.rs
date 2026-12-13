@@ -11,6 +11,7 @@ use biome_resolver::{
 use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     hash::{Hash, Hasher},
     ops::{Deref, DerefMut},
     str::FromStr,
@@ -120,8 +121,9 @@ impl Plugins {
 /// Relative filesystem references are joined to `base_dir`, then `.` and `..`
 /// components are lexically collapsed without resolving symbolic links. Package
 /// specifiers remain unchanged unless `resolve_package` is set, in which case
-/// `plugin_path` is replaced with the package's Biome manifest and the original
-/// package specifier is returned.
+/// `plugin_path` is replaced with the resolved path, the package's Biome
+/// manifest or a language plugin module inside the package. For a manifest,
+/// the original package specifier is returned.
 ///
 /// # Errors
 ///
@@ -134,14 +136,12 @@ fn normalize_plugin_reference(
 ) -> Result<Option<String>, crate::PluginDiagnostic> {
     if is_package_plugin_specifier(fs, plugin_path, base_dir) {
         if resolve_package {
-            let package_specifier = plugin_path.clone();
-            let (package_name, _) =
-                package_specifier_parts(&package_specifier).map_err(|error| {
-                    crate::PluginDiagnostic::cant_resolve_package(plugin_path, base_dir, error)
-                })?;
-            *plugin_path =
-                crate::resolve_package_manifest(fs, base_dir, package_name)?.into_string();
-            return Ok(Some(package_specifier));
+            let resolved = crate::resolve_package_plugin(fs, base_dir, plugin_path)?;
+            let package_specifier = std::mem::replace(plugin_path, resolved.into_string());
+            // A language plugin module selects no rules, so it needs no specifier.
+            if !crate::is_language_plugin_path(&package_specifier) {
+                return Ok(Some(package_specifier));
+            }
         }
     } else if let Some(normalized_path) = normalize_plugin_path(plugin_path, base_dir) {
         *plugin_path = normalized_path;
@@ -179,7 +179,7 @@ pub(crate) fn is_package_plugin_specifier(
         return false;
     };
 
-    if matches!(path.extension(), Some("grit" | "js" | "mjs")) {
+    if matches!(path.extension(), Some("grit" | "js" | "mjs" | "wasm")) {
         return !matches!(
             resolve_package_root(package_name, base_dir, fs),
             Err(ResolveError::NotFound)
@@ -219,7 +219,8 @@ impl DerefMut for Plugins {
     }
 }
 
-/// Configuration for one GritQL plugin.
+/// Configuration for one plugin: a rule plugin (GritQL or JavaScript), or a
+/// language plugin when the path ends in `.wasm`.
 ///
 /// Can be either a path or package name string, or an object with options:
 ///
@@ -278,13 +279,53 @@ impl PluginConfiguration {
         }
     }
 
+    /// Returns the object form of the entry, if it has one.
+    pub fn as_options(&self) -> Option<&PluginWithOptions> {
+        match self {
+            Self::Path(_) => None,
+            Self::PathWithOptions(opts) => Some(opts),
+        }
+    }
+
+    /// Returns whether the entry names a language plugin module.
+    pub fn is_language_plugin(&self) -> bool {
+        crate::is_language_plugin_path(self.path())
+    }
+
+    /// Returns whether the entry sets a field only language plugins accept.
+    pub fn has_language_fields(&self) -> bool {
+        self.language_fields() != Default::default()
+    }
+
     fn resolution_kind(&self) -> PluginResolvePath {
         match self {
             Self::Path(_) => PluginResolvePath::Project,
             Self::PathWithOptions(opts) => opts.resolution_kind.unwrap_or_default(),
         }
     }
+
+    fn language_fields(&self) -> LanguageFields<'_> {
+        self.as_options().map_or_else(Default::default, |opts| {
+            (
+                opts.checksum.as_deref(),
+                opts.formatter,
+                opts.linter,
+                opts.assist,
+                opts.languages.as_ref(),
+                opts.options.as_ref(),
+            )
+        })
+    }
 }
+
+type LanguageFields<'a> = (
+    Option<&'a str>,
+    Option<PluginToolSwitch>,
+    Option<PluginToolSwitch>,
+    Option<PluginToolSwitch>,
+    Option<&'a BTreeMap<String, PluginLanguageSwitches>>,
+    Option<&'a serde_json::Value>,
+);
 
 impl PartialEq for PluginConfiguration {
     fn eq(&self, other: &Self) -> bool {
@@ -292,6 +333,7 @@ impl PartialEq for PluginConfiguration {
             && self.includes() == other.includes()
             && self.resolution_kind() == other.resolution_kind()
             && self.resolved_package_specifier() == other.resolved_package_specifier()
+            && self.language_fields() == other.language_fields()
     }
 }
 
@@ -303,6 +345,11 @@ impl Hash for PluginConfiguration {
         self.includes().hash(state);
         self.resolution_kind().hash(state);
         self.resolved_package_specifier().hash(state);
+        // `options` is left out because `serde_json::Value` isn't `Hash`;
+        // hashing a subset of the compared fields keeps `Hash` consistent
+        // with `Eq`.
+        let (checksum, formatter, linter, assist, languages, _options) = self.language_fields();
+        (checksum, formatter, linter, assist, languages).hash(state);
     }
 }
 
@@ -345,6 +392,39 @@ pub struct PluginWithOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolution_kind: Option<PluginResolvePath>,
 
+    /// The SHA-256 of a language plugin module, in hexadecimal. When set,
+    /// Biome refuses to load a module whose contents don't match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<String>,
+
+    /// Turns formatting with a language plugin on or off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formatter: Option<PluginToolSwitch>,
+
+    /// Turns linting with a language plugin on or off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linter: Option<PluginToolSwitch>,
+
+    /// Turns the assist actions of a language plugin on or off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assist: Option<PluginToolSwitch>,
+
+    /// Switches for the languages of a language plugin, keyed by language
+    /// identifier. Any language the plugin provides can be named, its main
+    /// language included. A switch set here takes precedence over the one of
+    /// the whole plugin for files of that language.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub languages: Option<BTreeMap<String, PluginLanguageSwitches>>,
+
+    /// The options of a language plugin, passed to it unchanged. They are the
+    /// same map the plugin reads from its section of a dprint configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")
+    )]
+    pub options: Option<serde_json::Value>,
+
     /// Package specifier captured when config-relative resolution replaces `path`
     /// with an absolute Biome manifest path.
     ///
@@ -360,6 +440,41 @@ pub struct PluginWithOptions {
     #[cfg_attr(feature = "schema", schemars(skip))]
     #[doc(hidden)]
     pub resolved_package_specifier: Option<String>,
+}
+
+/// A switch for one tool of a language plugin.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Deserializable, Eq, Hash, PartialEq, Serialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginToolSwitch {
+    /// Whether the tool runs on files of the plugin's language. Takes
+    /// precedence over the top-level `enabled` of the tool, and an override
+    /// that sets `enabled` takes precedence over it. When unset, the
+    /// top-level setting applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+/// The switches for one language of a language plugin.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Deserializable, Eq, Hash, PartialEq, Serialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginLanguageSwitches {
+    /// Turns formatting of the language on or off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formatter: Option<PluginToolSwitch>,
+
+    /// Turns linting of the language on or off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linter: Option<PluginToolSwitch>,
+
+    /// Turns the assist actions on files of the language on or off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assist: Option<PluginToolSwitch>,
 }
 
 #[derive(
@@ -427,6 +542,7 @@ mod tests {
                 includes: Some(vec!["src/**/*.ts".parse().unwrap()]),
                 resolution_kind: None,
                 resolved_package_specifier: None,
+                ..Default::default()
             },
         )]);
 
@@ -451,18 +567,21 @@ mod tests {
                 includes: None,
                 resolution_kind: None,
                 resolved_package_specifier: None,
+                ..Default::default()
             }),
             PluginConfiguration::PathWithOptions(PluginWithOptions {
                 path: "./other/../other/object-plugin.grit".into(),
                 includes: None,
                 resolution_kind: Some(PluginResolvePath::Config),
                 resolved_package_specifier: None,
+                ..Default::default()
             }),
             PluginConfiguration::PathWithOptions(PluginWithOptions {
                 path: "./project-plugin.grit".into(),
                 includes: None,
                 resolution_kind: Some(PluginResolvePath::Project),
                 resolved_package_specifier: None,
+                ..Default::default()
             }),
         ]);
 
@@ -568,6 +687,7 @@ mod tests {
                 includes: None,
                 resolution_kind: Some(PluginResolvePath::Config),
                 resolved_package_specifier: None,
+                ..Default::default()
             },
         )]);
 
@@ -709,6 +829,47 @@ mod tests {
             "",
         );
         assert!(result.has_errors());
+    }
+
+    #[test]
+    fn deserialize_language_switches() {
+        let source = r#"{
+            "path": "apex.wasm",
+            "linter": { "enabled": false },
+            "languages": { "soql": { "formatter": { "enabled": false } } }
+        }"#;
+        let (config, diagnostics) = deserialize_from_json_str::<PluginConfiguration>(
+            source,
+            JsonParserOptions::default(),
+            "",
+        )
+        .consume();
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let config = config.unwrap();
+        assert!(config.has_language_fields());
+        let languages = config.as_options().unwrap().languages.as_ref().unwrap();
+        assert_eq!(
+            languages.get("soql"),
+            Some(&PluginLanguageSwitches {
+                formatter: Some(PluginToolSwitch {
+                    enabled: Some(false)
+                }),
+                ..Default::default()
+            })
+        );
+        let serde: PluginConfiguration = serde_json::from_str(source).unwrap();
+        assert_eq!(serde, config);
+    }
+
+    #[test]
+    fn language_switches_make_entries_differ() {
+        let plain: PluginConfiguration =
+            serde_json::from_str(r#"{ "path": "apex.wasm" }"#).unwrap();
+        let switched: PluginConfiguration = serde_json::from_str(
+            r#"{ "path": "apex.wasm", "languages": { "soql": { "linter": { "enabled": false } } } }"#,
+        )
+        .unwrap();
+        assert_ne!(plain, switched);
     }
 
     #[test]
