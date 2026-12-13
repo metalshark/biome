@@ -5,7 +5,8 @@ use crate::runner::diagnostics::{ResultExt, ResultIoExt, UnhandledDiagnostic};
 use crate::runner::execution::Execution;
 use biome_console::{Console, ConsoleExt};
 use biome_diagnostics::{
-    Diagnostic, DiagnosticExt, DiagnosticTags, Error, PrintDiagnostic, Severity, category,
+    Diagnostic, DiagnosticExt, DiagnosticTags, Error, LineIndexBuf, PrintDiagnostic, Severity,
+    SourceCode, category,
 };
 use biome_fs::{BiomePath, File, FileSystem, OpenOptions, resolve_symbolic_link_target};
 use biome_languages::DocumentFileSource;
@@ -17,11 +18,21 @@ use biome_service::workspace::{
     OpenFileParams, ProcessFileResult, SupportKind, SupportsFeatureParams,
 };
 use biome_service::{Workspace, WorkspaceError};
+use std::sync::Arc;
+
+pub(crate) type SharedSource = Arc<SourceCode<String, LineIndexBuf>>;
+
+pub(crate) fn shared_source(text: String) -> SharedSource {
+    Arc::new(SourceCode {
+        text,
+        line_starts: None,
+    })
+}
 
 #[derive(Debug)]
 pub(crate) struct ChangedFile {
     pub(crate) path: BiomePath,
-    pub(crate) content: String,
+    pub(crate) content: SharedSource,
     pub(crate) version: i32,
 }
 
@@ -64,7 +75,7 @@ pub(crate) enum Message {
     },
     Diagnostics {
         file_path: String,
-        content: String,
+        content: Option<SharedSource>,
         diagnostics: Vec<Error>,
         skipped_diagnostics: u32,
         /// Total number of errors returned by the workspace (may exceed diagnostics.len()
@@ -77,7 +88,7 @@ pub(crate) enum Message {
     },
     Diff {
         file_name: String,
-        old: String,
+        old: SharedSource,
         new: String,
         diff_kind: DiffKind,
     },
@@ -388,7 +399,7 @@ impl<'ctx, 'app> WorkspaceFile<'ctx, 'app> {
         let blocked = format && result.format_with_errors_disabled;
         let status = if !blocked
             && ctx.execution().requires_write_access()
-            && let Some(mut output) = result.output
+            && let Some(output) = result.output
         {
             let written = self
                 .file
@@ -398,25 +409,27 @@ impl<'ctx, 'app> WorkspaceFile<'ctx, 'app> {
                 && !result.format_with_errors_disabled
                 && self.synchronize_workspace;
             // Diagnostics still refer to the transformed text if the write fails.
-            report(if !has_diagnostics {
-                String::new()
-            } else if sync {
-                output.clone()
+            let changed = if sync {
+                let content = shared_source(output);
+                report(has_diagnostics.then(|| Arc::clone(&content)));
+                Some(ChangedFile {
+                    path: self.path.clone(),
+                    content,
+                    version: self.file.file_version(),
+                })
             } else {
-                std::mem::take(&mut output)
-            });
+                report(has_diagnostics.then(|| shared_source(output)));
+                None
+            };
             written?;
-            FileStatus::Changed(sync.then(|| ChangedFile {
-                path: self.path.clone(),
-                content: output,
-                version: self.file.file_version(),
-            }))
+            FileStatus::Changed(changed)
         } else {
-            report(if has_diagnostics {
-                self.input()?
+            let input = if has_diagnostics {
+                Some(shared_source(self.input()?))
             } else {
-                String::new()
-            });
+                None
+            };
+            report(input.clone());
             if blocked {
                 return Err(Message::from(
                     WorkspaceError::format_with_errors_disabled()
@@ -426,7 +439,10 @@ impl<'ctx, 'app> WorkspaceFile<'ctx, 'app> {
             if let Some(output) = result.output {
                 FileStatus::Message(Message::Diff {
                     file_name: self.path.to_string(),
-                    old: self.input()?,
+                    old: match input {
+                        Some(input) => input,
+                        None => shared_source(self.input()?),
+                    },
                     new: output,
                     diff_kind: DiffKind::Format,
                 })
@@ -697,6 +713,27 @@ mod tests {
             file_features: HashMap::default(),
         };
 
+        ctx.execution.write = false;
+        {
+            let mut file = WorkspaceFile::new(&ctx, path.clone()).unwrap();
+            let status = file
+                .finish_processing(&ctx, result_with_diagnostic(UPDATED.into()))
+                .unwrap();
+            let FileStatus::Message(Message::Diff { old, new, .. }) = status else {
+                panic!()
+            };
+            let Message::Diagnostics {
+                content: Some(source),
+                ..
+            } = ctx.messages.lock().unwrap().pop().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(old.text, SOURCE);
+            assert_eq!(new, UPDATED);
+            assert!(Arc::ptr_eq(&old, &source));
+        }
+        ctx.execution.write = true;
         ctx.sync = true;
         {
             let mut temporary = WorkspaceFile::new(&ctx, path.clone()).unwrap();
@@ -733,18 +770,18 @@ mod tests {
             else {
                 panic!()
             };
-            assert_eq!(content, UPDATED);
+            let content = content.unwrap();
+            assert_eq!(content.text.as_str(), UPDATED);
+            assert_eq!(content.text.as_ptr(), ptr);
             if sync {
                 let FileStatus::Changed(Some(changed)) = status else {
                     panic!()
                 };
                 assert_eq!(changed.path, path);
-                assert_eq!(changed.content, UPDATED);
-                assert_eq!(changed.content.as_ptr(), ptr);
+                assert!(Arc::ptr_eq(&changed.content, &content));
                 assert_eq!(changed.version, 1);
             } else {
                 assert!(matches!(status, FileStatus::Changed(None)));
-                assert_eq!(content.as_ptr(), ptr);
             }
             assert_eq!(workspace_file.input().unwrap(), SOURCE);
         }
@@ -763,7 +800,7 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!(content, attempted);
+        assert_eq!(content.unwrap().text.as_str(), attempted);
         drop(workspace_file);
 
         let mut disk_content = String::new();
@@ -772,6 +809,42 @@ mod tests {
             .read_to_string(&mut disk_content)
             .unwrap();
         assert_eq!(disk_content, UPDATED);
+    }
+
+    #[test]
+    fn collected_diagnostics_share_the_source_buffer() {
+        use crate::runner::collector::Collector;
+        use crate::runner::impls::collectors::default::DefaultCollector;
+        use crossbeam::channel::{never, unbounded};
+
+        let content = super::shared_source(String::from("debugger; debugger;"));
+        let (sender, receiver) = unbounded();
+        sender
+            .send(Message::Diagnostics {
+                file_path: "file.js".into(),
+                content: Some(Arc::clone(&content)),
+                diagnostics: vec![
+                    Error::from(super::UnhandledDiagnostic),
+                    Error::from(super::UnhandledDiagnostic),
+                ],
+                errors: 2,
+                warnings: 0,
+                infos: 0,
+                skipped_diagnostics: 0,
+            })
+            .unwrap();
+        drop(sender);
+
+        let collector = DefaultCollector::new(None).with_verbose(true);
+        collector.run(receiver, never(), &TestExecution { write: true });
+        let diagnostics = collector.result(Duration::ZERO).diagnostics;
+        assert_eq!(diagnostics.len(), 2);
+        for diagnostic in diagnostics {
+            assert_eq!(
+                diagnostic.location().source_code.unwrap().text.as_ptr(),
+                content.text.as_ptr()
+            );
+        }
     }
 
     #[test]

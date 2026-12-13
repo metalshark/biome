@@ -1,3 +1,5 @@
+use crate::runner::process_file::SharedSource;
+use biome_diagnostics::location::AsSourceCode;
 use biome_diagnostics::{
     Advices, Category, Diagnostic, DiagnosticExt, DiagnosticTags, Error, Visit, category,
 };
@@ -13,7 +15,7 @@ use std::io;
 )]
 pub(crate) struct CIFormatDiffDiagnostic {
     #[advice]
-    pub(crate) diff: ContentDiffAdvice,
+    pub(crate) diff: ContentDiffAdvice<SharedSource>,
 }
 
 #[derive(Debug, Diagnostic)]
@@ -24,7 +26,7 @@ pub(crate) struct CIFormatDiffDiagnostic {
 )]
 pub(crate) struct FormatDiffDiagnostic {
     #[advice]
-    pub(crate) diff: ContentDiffAdvice,
+    pub(crate) diff: ContentDiffAdvice<SharedSource>,
 }
 
 #[derive(Debug, Diagnostic)]
@@ -41,15 +43,17 @@ pub(crate) struct MigrateDiffDiagnostic {
 }
 
 #[derive(Debug)]
-pub(crate) struct ContentDiffAdvice {
-    pub(crate) old: String,
+pub(crate) struct ContentDiffAdvice<T = String> {
+    pub(crate) old: T,
     pub(crate) new: String,
 }
 
-impl Advices for ContentDiffAdvice {
+impl<T: AsSourceCode> Advices for ContentDiffAdvice<T> {
     fn record(&self, visitor: &mut dyn Visit) -> io::Result<()> {
-        let diff = TextEdit::from_unicode_words(self.old.as_str(), self.new.as_str());
-        visitor.record_diff(&diff)
+        if let Some(old) = self.old.as_source_code() {
+            visitor.record_diff(&TextEdit::from_unicode_words(old.text, &self.new))?;
+        }
+        Ok(())
     }
 }
 

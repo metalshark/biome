@@ -44,6 +44,11 @@ pub trait DiagnosticExt: internal::Sealed + Sized {
     where
         Error: From<internal::FileSourceCodeDiagnostic<Self>>;
 
+    /// Attaches owned or shared source text without copying it when the diagnostic lacks a source.
+    fn with_owned_file_source_code<S: AsSourceCode>(self, source_code: S) -> Error
+    where
+        Error: From<internal::FileSourceCodeDiagnostic<Self, S>>;
+
     /// Returns a new diagnostic with additional `tags`
     fn with_tags(self, tags: DiagnosticTags) -> Error
     where
@@ -106,6 +111,16 @@ impl<E: AsDiagnostic> DiagnosticExt for E {
     {
         Error::from(internal::FileSourceCodeDiagnostic {
             source_code: source_code.as_source_code().map(SourceCode::to_owned),
+            source: self,
+        })
+    }
+
+    fn with_owned_file_source_code<S: AsSourceCode>(self, source_code: S) -> Error
+    where
+        Error: From<internal::FileSourceCodeDiagnostic<Self, S>>,
+    {
+        Error::from(internal::FileSourceCodeDiagnostic {
+            source_code,
             source: self,
         })
     }
@@ -256,7 +271,7 @@ mod internal {
     use crate::{
         Advices, Backtrace, Category, Diagnostic, DiagnosticTags, LineIndex, LineIndexBuf,
         Location, LogCategory, Resource, Severity, SourceCode, Visit,
-        diagnostic::internal::AsDiagnostic,
+        diagnostic::internal::AsDiagnostic, location::AsSourceCode,
     };
 
     /// This trait is inherited by `DiagnosticExt` and `Context`, since it's
@@ -539,12 +554,12 @@ mod internal {
     /// Diagnostic type returned by [super::DiagnosticExt::with_file_source_code],
     /// uses `source_code` as its location source code if `source` doesn't
     /// return one.
-    pub struct FileSourceCodeDiagnostic<E> {
-        pub(super) source_code: Option<SourceCode<String, LineIndexBuf>>,
+    pub struct FileSourceCodeDiagnostic<E, S = Option<SourceCode<String, LineIndexBuf>>> {
+        pub(super) source_code: S,
         pub(super) source: E,
     }
 
-    impl<E: Debug> Debug for FileSourceCodeDiagnostic<E> {
+    impl<E: Debug, S: Debug> Debug for FileSourceCodeDiagnostic<E, S> {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("Diagnostic")
                 .field("source_code", &self.source_code)
@@ -553,7 +568,7 @@ mod internal {
         }
     }
 
-    impl<E: AsDiagnostic> Diagnostic for FileSourceCodeDiagnostic<E> {
+    impl<E: AsDiagnostic, S: AsSourceCode + Debug> Diagnostic for FileSourceCodeDiagnostic<E, S> {
         fn category(&self) -> Option<&'static Category> {
             self.source.as_diagnostic().category()
         }
@@ -571,10 +586,10 @@ mod internal {
         }
 
         fn advices(&self, visitor: &mut dyn Visit) -> io::Result<()> {
-            if let Some(source_code) = &self.source_code {
+            if let Some(source_code) = self.source_code.as_source_code() {
                 let mut visitor = FileSourceCodeVisitor {
                     visitor,
-                    source_code: source_code.as_deref(),
+                    source_code,
                 };
 
                 self.source.as_diagnostic().advices(&mut visitor)
@@ -584,10 +599,10 @@ mod internal {
         }
 
         fn verbose_advices(&self, visitor: &mut dyn Visit) -> io::Result<()> {
-            if let Some(source_code) = &self.source_code {
+            if let Some(source_code) = self.source_code.as_source_code() {
                 let mut visitor = FileSourceCodeVisitor {
                     visitor,
-                    source_code: source_code.as_deref(),
+                    source_code,
                 };
 
                 self.source.as_diagnostic().verbose_advices(&mut visitor)
@@ -601,7 +616,7 @@ mod internal {
             Location {
                 source_code: location
                     .source_code
-                    .or_else(|| Some(self.source_code.as_ref()?.as_deref())),
+                    .or_else(|| self.source_code.as_source_code()),
                 ..location
             }
         }

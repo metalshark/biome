@@ -101,20 +101,6 @@ pub struct SourceCode<T, L> {
     pub line_starts: Option<L>,
 }
 
-impl<T, L> SourceCode<T, L> {
-    /// Converts a `SourceCode<T, L>` to `SourceCode<&T::Target, &L::Target>`.
-    pub(crate) fn as_deref(&self) -> SourceCode<&<T as Deref>::Target, &<L as Deref>::Target>
-    where
-        T: Deref,
-        L: Deref,
-    {
-        SourceCode {
-            text: &self.text,
-            line_starts: self.line_starts.as_deref(),
-        }
-    }
-}
-
 impl BorrowedSourceCode<'_> {
     /// Converts a `SourceCode<&str, &LineIndex>` to `SourceCode<String, LineIndexBuf>`.
     pub(crate) fn to_owned(self) -> OwnedSourceCode {
@@ -311,6 +297,12 @@ pub trait AsSourceCode {
 impl<T: AsSourceCode> AsSourceCode for Option<T> {
     fn as_source_code(&self) -> Option<BorrowedSourceCode<'_>> {
         self.as_ref().and_then(T::as_source_code)
+    }
+}
+
+impl<T: AsSourceCode> AsSourceCode for std::sync::Arc<T> {
+    fn as_source_code(&self) -> Option<BorrowedSourceCode<'_>> {
+        T::as_source_code(self)
     }
 }
 

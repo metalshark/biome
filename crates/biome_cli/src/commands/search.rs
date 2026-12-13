@@ -7,6 +7,7 @@ use crate::runner::impls::commands::traversal::TraversalCommand;
 use crate::runner::impls::executions::summary_verb::SummaryVerbExecution;
 use crate::runner::process_file::{
     FileStatus, Message, ProcessFile, ProcessStdinFilePayload, WorkspaceFile, document_file_source,
+    shared_source,
 };
 use biome_configuration::vcs::VcsConfiguration;
 use biome_configuration::{Configuration, FilesConfiguration};
@@ -164,7 +165,7 @@ impl ProcessFile for SearchProcessFile {
 
         let search_results = Message::Diagnostics {
             file_path: file_name,
-            content: input,
+            content: (matches_len > 0).then(|| shared_source(input)),
             diagnostics: result
                 .matches
                 .into_iter()

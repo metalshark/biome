@@ -997,10 +997,11 @@ impl CheckFileSizeResult {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ChangeFileParams {
+#[cfg_attr(feature = "schema", schemars(rename = "ChangeFileParams"))]
+pub struct FileChange<T> {
     pub project_key: ProjectKey,
     pub path: BiomePath,
-    pub content: String,
+    pub content: T,
     pub version: i32,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1010,6 +1011,8 @@ pub struct ChangeFileParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editor_features: Option<EditorFeatures>,
 }
+
+pub type ChangeFileParams = FileChange<String>;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1777,6 +1780,21 @@ pub trait Workspace: Send + Sync + RefUnwindSafe {
     /// the client. Otherwise, the change records the content on disk, for
     /// example after the client wrote the file.
     fn change_file(&self, params: ChangeFileParams) -> Result<ChangeFileResult, WorkspaceError>;
+
+    /// Records a change while the caller retains the text for diagnostics.
+    fn change_file_borrowed(
+        &self,
+        params: FileChange<&str>,
+    ) -> Result<ChangeFileResult, WorkspaceError> {
+        self.change_file(ChangeFileParams {
+            project_key: params.project_key,
+            path: params.path,
+            content: params.content.to_owned(),
+            version: params.version,
+            inline_config: params.inline_config,
+            editor_features: params.editor_features,
+        })
+    }
 
     /// Processes a file by applying linting, formatting, and assist without changing the open workspace document.
     /// This is a stateless operation, which means that the new document, after the fixes/fomatting, isn't saved in the workspace.
