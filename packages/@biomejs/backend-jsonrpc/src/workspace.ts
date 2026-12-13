@@ -16040,6 +16040,11 @@ export interface UpdateSettingsResult {
 export interface Diagnostic {
 	advices: Advices;
 	category?: Category;
+	/**
+	 * The link of a category registered at runtime, which the serialized
+	 * category, a name, doesn't carry.
+	 */
+	categoryLink?: string;
 	description: string;
 	location: Location;
 	message: MarkupBuf;
@@ -17054,7 +17059,8 @@ export type Category =
 	| "suppressions/incorrect"
 	| "args/fileNotFound"
 	| "flags/invalid"
-	| "semanticTests";
+	| "semanticTests"
+	| string;
 export interface Location {
 	path?: Resource;
 	sourceCode?: string;

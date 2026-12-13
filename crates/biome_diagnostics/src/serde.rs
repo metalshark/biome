@@ -15,12 +15,16 @@ use crate::{
 };
 
 /// Serializable representation for a [Diagnostic](super::Diagnostic).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(test, derive(Eq, PartialEq))]
 pub struct Diagnostic {
     category: Option<&'static Category>,
+    /// The link of a category registered at runtime, which the serialized
+    /// category, a name, doesn't carry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    category_link: Option<&'static str>,
     severity: Severity,
     description: String,
     message: MarkupBuf,
@@ -29,6 +33,79 @@ pub struct Diagnostic {
     location: Location,
     tags: DiagnosticTags,
     source: Option<Box<Self>>,
+}
+
+impl std::fmt::Debug for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("Diagnostic");
+        debug.field("category", &self.category);
+        if let Some(link) = &self.category_link {
+            debug.field("category_link", link);
+        }
+        debug
+            .field("severity", &self.severity)
+            .field("description", &self.description)
+            .field("message", &self.message)
+            .field("advices", &self.advices)
+            .field("verbose_advices", &self.verbose_advices)
+            .field("location", &self.location)
+            .field("tags", &self.tags)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+struct CategoryText<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+/// The fields of a serialized [Diagnostic].
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagnosticFields<'a> {
+    #[serde(borrow)]
+    category: Option<CategoryText<'a>>,
+    #[serde(default, borrow)]
+    category_link: Option<CategoryText<'a>>,
+    severity: Severity,
+    description: String,
+    message: MarkupBuf,
+    advices: Advices,
+    verbose_advices: Advices,
+    location: Location,
+    tags: DiagnosticTags,
+    source: Option<Box<Diagnostic>>,
+}
+
+fn registered_link(category: Option<&Category>) -> Option<&'static str> {
+    category
+        .filter(|category| category.is_registered())
+        .and_then(Category::link)
+}
+
+impl<'de> Deserialize<'de> for Diagnostic {
+    /// A category registered in the process that serialized the diagnostic
+    /// is registered here too, with its link.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let fields = DiagnosticFields::deserialize(deserializer)?;
+        let category = fields.category.map(|name| {
+            biome_diagnostics_categories::register(
+                &name.0,
+                fields.category_link.as_ref().map(|link| link.0.as_ref()),
+            )
+        });
+        Ok(Self {
+            category,
+            category_link: registered_link(category),
+            severity: fields.severity,
+            description: fields.description,
+            message: fields.message,
+            advices: fields.advices,
+            verbose_advices: fields.verbose_advices,
+            location: fields.location,
+            tags: fields.tags,
+            source: fields.source,
+        })
+    }
 }
 
 impl Diagnostic {
@@ -64,6 +141,7 @@ impl Diagnostic {
 
         Self {
             category,
+            category_link: registered_link(category),
             severity,
             description,
             message,
@@ -576,5 +654,49 @@ mod tests {
         let round_trip: super::Advices = from_value(json).unwrap();
 
         assert_eq!(round_trip, advice);
+    }
+
+    /// A category registered at runtime keeps its link across processes,
+    /// because the diagnostic carries it.
+    #[test]
+    fn a_registered_category_keeps_its_link_through_serde() {
+        #[derive(Debug, crate::Diagnostic)]
+        #[diagnostic(message = "A thing.")]
+        struct Registered {
+            #[category]
+            category: &'static crate::Category,
+        }
+        let category = crate::register_category(
+            "lint/serdelang/style/noThing",
+            Some("https://example.com/no-thing"),
+        );
+        let json = to_value(super::Diagnostic::new(Registered { category })).unwrap();
+        assert_eq!(json["categoryLink"], "https://example.com/no-thing");
+
+        let encoded = json.to_string();
+        let fields: super::DiagnosticFields<'_> = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            fields.category.unwrap().0,
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            fields.category_link.unwrap().0,
+            std::borrow::Cow::Borrowed(_)
+        ));
+
+        let mut json = json;
+        json["category"] = "lint/serdeother/style/noThing".into();
+        let diagnostic: super::Diagnostic = from_value(json).unwrap();
+        let category = crate::Diagnostic::category(&diagnostic).unwrap();
+        assert_eq!(category.name(), "lint/serdeother/style/noThing");
+        assert_eq!(category.link(), Some("https://example.com/no-thing"));
+
+        let mut json = to_value(diagnostic).unwrap();
+        json["categoryLink"] = "https://example.com/other".into();
+        let decoded: super::Diagnostic = from_value(json).unwrap();
+        assert_eq!(
+            to_value(decoded).unwrap()["categoryLink"],
+            "https://example.com/no-thing"
+        );
     }
 }

@@ -33,6 +33,7 @@ pub fn main() -> io::Result<()> {
             pub static #meta_ident: crate::Category = crate::Category {
                 name: #name,
                 link: #link,
+                registered: false,
             };
         });
 
@@ -59,7 +60,7 @@ pub fn main() -> io::Result<()> {
             fn from_str(name: &str) -> Result<Self, ()> {
                 match name {
                     #( #parse_arms )*
-                    _ => Err(()),
+                    _ => crate::registered(name).ok_or(()),
                 }
             }
         }
@@ -71,10 +72,13 @@ pub fn main() -> io::Result<()> {
             }
 
             fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
-                let mut map = serde_json::Map::new();
-                map.insert("type".into(), "string".into());
-                map.insert("enum".into(), vec![#( serde_json::Value::from(#enum_variants) ),*].into());
-                schemars::Schema::from(map)
+                let names = [#(#enum_variants),*];
+                schemars::json_schema!({
+                    "anyOf": [
+                        { "type": "string", "enum": names.as_slice() },
+                        { "type": "string" }
+                    ]
+                })
             }
         }
 

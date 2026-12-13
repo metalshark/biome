@@ -37,7 +37,9 @@ pub use termcolor;
 pub use biome_console as console;
 
 // Re-export macros from utility crates
-pub use biome_diagnostics_categories::{Category, category, category_concat};
+pub use biome_diagnostics_categories::{
+    Category, category, category_concat, register as register_category,
+};
 pub use biome_diagnostics_macros::Diagnostic;
 
 pub use crate::advice::{

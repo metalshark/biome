@@ -291,8 +291,12 @@ fn to_sarif_driver_rule<'a>(
 
     let description: &'a str = if name == "format" {
         "Follow a consistent style—handling things like spacing, indentation, line breaks, and punctuation to make code easier to read and maintain."
-    } else if let Some(description) =
-        rule_descriptions.get(name.split('/').next_back().unwrap_or_default())
+    } else if let Some(description) = rule_descriptions
+        .get(name.split('/').next_back().unwrap_or_default())
+        // The descriptions are those of Biome's rules, and a category
+        // registered at runtime, such as a language plugin rule, may share
+        // a rule name with one of them.
+        .filter(|_| !category.is_registered())
     {
         description
     } else {

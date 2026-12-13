@@ -20,6 +20,9 @@ schemars   = { workspace = true, optional = true }
 serde      = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 
+[dev-dependencies]
+serde_json = { workspace = true }
+
 [build-dependencies]
 quote = { workspace = true }
 
