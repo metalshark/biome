@@ -463,6 +463,53 @@ type User {
 }
 
 #[test]
+fn lint_diagnostic_limit_preserves_total_errors() {
+    let (workspace, project_key) = create_server();
+    for (path, source) in [
+        ("file.js", "debugger;\ndebugger;"),
+        ("biome.json", r#"{"unknown":1,"root":true,"root":true}"#),
+        (
+            "file.html",
+            "<script>debugger;</script><script>debugger;</script>",
+        ),
+    ] {
+        workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: BiomePath::new(path),
+                content: FileContent::from_client(source),
+                document_file_source: None,
+                persist_node_cache: false,
+                inline_config: None,
+                editor_features: None,
+            })
+            .unwrap();
+
+        let file = FileGuard::new(workspace.as_ref(), project_key, BiomePath::new(path)).unwrap();
+        for limit in 0..=2 {
+            let result = file
+                .pull_diagnostics(
+                    RuleCategories::all(),
+                    vec![],
+                    vec![],
+                    false,
+                    Some(limit),
+                    Severity::Hint,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                result.diagnostics.len(),
+                limit as usize,
+                "{path}, limit {limit}"
+            );
+            assert_eq!(result.errors, 2);
+            assert_eq!(result.skipped_diagnostics, u64::from(2 - limit));
+        }
+    }
+}
+
+#[test]
 fn correctly_pulls_lint_diagnostics() {
     let (workspace, project_key) = create_server();
 
