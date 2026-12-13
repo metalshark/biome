@@ -269,7 +269,7 @@ impl Collector for DefaultCollector {
                         if should_collect || execution.is_ci() {
                             let diag = diag
                                 .with_file_path(file_path.as_str())
-                                .with_file_source_code(content.as_str());
+                                .with_owned_file_source_code(content.clone());
                             self.push_diagnostic(diag);
                         }
                     }
@@ -302,37 +302,22 @@ impl Collector for DefaultCollector {
                     if self.should_skip_diagnostic(severity, DiagnosticTags::empty()) {
                         continue;
                     }
-                    let should_collect = self.should_collect();
-
-                    if should_collect {
-                        match diff_kind {
-                            DiffKind::Format => {
-                                let diag = if execution.is_ci() {
-                                    CIFormatDiffDiagnostic {
-                                        diff: ContentDiffAdvice {
-                                            old: old.clone(),
-                                            new: new.clone(),
-                                        },
-                                    }
-                                    .with_severity(severity)
-                                    .with_file_source_code(old.as_str())
-                                    .with_file_path(file_path.clone())
-                                } else {
-                                    FormatDiffDiagnostic {
-                                        diff: ContentDiffAdvice {
-                                            old: old.clone(),
-                                            new: new.clone(),
-                                        },
-                                    }
-                                    .with_severity(severity)
-                                    .with_file_source_code(old.as_str())
-                                    .with_file_path(file_path.clone())
-                                };
-                                if should_collect || execution.is_ci() {
-                                    self.push_diagnostic(diag);
-                                }
-                            }
-                        }
+                    if self.should_collect() {
+                        let DiffKind::Format = diff_kind;
+                        let diff = ContentDiffAdvice {
+                            old: old.clone(),
+                            new,
+                        };
+                        let diagnostic = if execution.is_ci() {
+                            CIFormatDiffDiagnostic { diff }.with_severity(severity)
+                        } else {
+                            FormatDiffDiagnostic { diff }.with_severity(severity)
+                        };
+                        self.push_diagnostic(
+                            diagnostic
+                                .with_owned_file_source_code(old)
+                                .with_file_path(file_path),
+                        );
                     }
                 }
                 Message::Stats(stats) => match stats {

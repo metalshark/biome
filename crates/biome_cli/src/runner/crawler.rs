@@ -7,7 +7,7 @@ use biome_diagnostics::{Error, Severity};
 use biome_fs::{BiomePath, FileSystem, PathInterner, PathKind, TraversalContext, TraversalScope};
 use biome_service::Workspace;
 use biome_service::projects::ProjectKey;
-use biome_service::workspace::{ChangeFileParams, FeaturesSupported};
+use biome_service::workspace::{FeaturesSupported, FileChange};
 use camino::Utf8PathBuf;
 use crossbeam::channel::{Sender, unbounded};
 use papaya::{HashMap, HashSet, HashSetRef, LocalGuard};
@@ -96,10 +96,10 @@ pub trait Crawler<Output> {
 
             if use_server {
                 for changed_file in ctx.take_changed_files() {
-                    let result = workspace.change_file(ChangeFileParams {
+                    let result = workspace.change_file_borrowed(FileChange {
                         project_key,
                         path: changed_file.path,
-                        content: changed_file.content,
+                        content: changed_file.content.text.as_str(),
                         version: changed_file.version,
                         inline_config: None,
                         editor_features: None,

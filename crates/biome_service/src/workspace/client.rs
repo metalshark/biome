@@ -190,6 +190,13 @@ where
         self.request("biome/change_file", params)
     }
 
+    fn change_file_borrowed(
+        &self,
+        params: super::FileChange<&str>,
+    ) -> Result<ChangeFileResult, WorkspaceError> {
+        self.request("biome/change_file", params)
+    }
+
     fn process_file(&self, params: ProcessFileParams) -> Result<ProcessFileResult, WorkspaceError> {
         self.request("biome/process_file", params)
     }
