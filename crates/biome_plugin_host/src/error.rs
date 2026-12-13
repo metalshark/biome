@@ -82,6 +82,8 @@ pub enum CallError {
     /// The plugin reported an error, such as a file that does not parse. This
     /// is an ordinary outcome, not a fault of the plugin.
     Failure(String),
+    /// The requested byte range is not a valid UTF-8 slice of the input.
+    InvalidRange { start: u32, end: u32 },
     /// The input is larger than the host sends to a plugin.
     InputTooLarge { size: usize, max: usize },
     /// The plugin did not finish within the time limit.
@@ -104,7 +106,10 @@ impl CallError {
     pub const fn poisons_instance(&self) -> bool {
         !matches!(
             self,
-            Self::Failure(_) | Self::InputTooLarge { .. } | Self::Unsupported(_)
+            Self::Failure(_)
+                | Self::InvalidRange { .. }
+                | Self::InputTooLarge { .. }
+                | Self::Unsupported(_)
         )
     }
 }
@@ -113,6 +118,10 @@ impl fmt::Display for CallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Failure(message) => f.write_str(message),
+            Self::InvalidRange { start, end } => write!(
+                f,
+                "the byte range {start}..{end} is not a valid UTF-8 slice of the file"
+            ),
             Self::InputTooLarge { size, max } => write!(
                 f,
                 "the file is {size} bytes, which is more than the plugin limit of {max} bytes"

@@ -6,10 +6,14 @@ const MIB: usize = 1024 * 1024;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeLimits {
     pub(crate) max_module_bytes: usize,
+    pub(crate) max_input_bytes: usize,
+    pub(crate) call_deadline: Duration,
     pub(crate) load_deadline: Duration,
     pub(crate) memory_base: usize,
+    pub(crate) memory_per_input_byte: usize,
     pub(crate) memory_max: usize,
     pub(crate) wasm_stack: usize,
+    pub(crate) max_diagnostics: usize,
     pub(crate) max_stderr_bytes: usize,
     pub(crate) calls_per_instance: u32,
 }
@@ -18,10 +22,14 @@ impl Default for RuntimeLimits {
     fn default() -> Self {
         Self {
             max_module_bytes: 16 * MIB,
+            max_input_bytes: 16 * MIB,
+            call_deadline: Duration::from_secs(20),
             load_deadline: Duration::from_secs(5),
             memory_base: 64 * MIB,
+            memory_per_input_byte: 64,
             memory_max: 256 * MIB,
             wasm_stack: 8 * MIB,
+            max_diagnostics: 1_000,
             max_stderr_bytes: 8 * 1024,
             calls_per_instance: 10_000,
         }
@@ -37,6 +45,22 @@ impl RuntimeLimits {
         usize::try_from(module_minimum)
             .unwrap_or(usize::MAX)
             .saturating_add(self.memory_base)
+            .min(self.memory_max)
+    }
+
+    /// Returns the memory limit for an input of `input_bytes` on top of
+    /// `floor`, using the plugin's own estimate per input byte when it gives
+    /// one.
+    #[cfg(feature = "engine")]
+    pub(crate) fn memory_for_input(
+        &self,
+        floor: usize,
+        input_bytes: usize,
+        per_byte: Option<u32>,
+    ) -> usize {
+        let per_byte = per_byte.map_or(self.memory_per_input_byte, |value| value as usize);
+        floor
+            .saturating_add(input_bytes.saturating_mul(per_byte))
             .min(self.memory_max)
     }
 }

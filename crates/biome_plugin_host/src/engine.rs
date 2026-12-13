@@ -15,18 +15,22 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::thread;
 use std::time::Duration;
 
-use biome_plugin_types::{ConfigIssue, LintInfo, LintInfoRequest};
+use biome_plugin_types::{
+    Analysis, AnalysisCategory, ConfigIssue, LintInfo, LintInfoRequest, LintRequest,
+};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
 use wasmtime::{
     AsContextMut, Caller, Config, Engine, Extern, Instance, Linker, Memory, Module,
     ResourceLimiter, Store, Trap, TypedFunc, WasmParams, WasmResults,
 };
 
+use crate::validate::{validate_analysis, validate_text_output};
 use crate::{
-    CallError, ConfigDiagnostic, FileMatching, LoadError, ModuleShape, PluginConfig, PluginInfo,
-    RuntimeLimits,
+    CallError, Capabilities, ConfigDiagnostic, FileMatching, LoadError, ModuleShape, PluginConfig,
+    PluginInfo, RuntimeLimits,
 };
 
 /// How often the epoch advances. Deadlines are counted in these ticks.
@@ -197,6 +201,17 @@ impl LoadedPlugin {
         Arc::strong_count(&self.inner)
     }
 
+    /// Returns how many configurations the idle instances hold registered.
+    #[cfg(test)]
+    pub(crate) fn registered_configs(&self) -> usize {
+        self.inner
+            .pool
+            .lock()
+            .iter()
+            .map(|instance| instance.registered.len())
+            .sum()
+    }
+
     /// Returns whether the plugin formats a byte range of a file.
     pub fn supports_range_formatting(&self) -> bool {
         self.inner.shape.capabilities.format_range
@@ -280,6 +295,42 @@ impl std::fmt::Debug for ConfiguredPlugin {
     }
 }
 
+/// The result of formatting a file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FormatOutcome {
+    /// The text is already formatted.
+    Unchanged,
+    /// The formatted text.
+    Changed(String),
+}
+
+/// The result of linting a file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LintOutcome {
+    /// The diagnostics the host kept.
+    pub analysis: Analysis,
+    /// The number of diagnostics past the host limit, which the host dropped.
+    pub dropped: usize,
+}
+
+/// The result of applying fixes to a file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FixAllOutcome {
+    /// The fixed text, or `None` when nothing changed.
+    pub text: Option<String>,
+    /// The diagnostics that remain after the fixes.
+    pub analysis: Analysis,
+}
+
+/// The debug output a plugin can produce.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DebugKind {
+    /// The plugin's syntax tree.
+    Tree,
+    /// The plugin's formatter intermediate representation.
+    FormatterIr,
+}
+
 impl ConfiguredPlugin {
     /// Returns the loaded plugin.
     pub fn plugin(&self) -> &LoadedPlugin {
@@ -301,6 +352,294 @@ impl ConfiguredPlugin {
     pub fn file_matching(&self) -> &FileMatching {
         &self.file_matching
     }
+
+    /// Formats a whole file. `path` is relative to the workspace, with `/`
+    /// separators.
+    pub fn format(&self, path: &str, text: &str) -> Result<FormatOutcome, CallError> {
+        self.format_with_overrides(path, text, None, &Map::new())
+    }
+
+    /// Formats the part of a file inside `start..end` (byte offsets) and
+    /// returns the whole formatted text.
+    pub fn format_range(
+        &self,
+        path: &str,
+        text: &str,
+        start: u32,
+        end: u32,
+    ) -> Result<FormatOutcome, CallError> {
+        self.format_with_overrides(path, text, Some((start, end)), &Map::new())
+    }
+
+    /// Formats a file, or the part of it inside `range`, with `overrides`
+    /// taking the place of the plugin options of the same keys for this call
+    /// only, as dprint's per-file override configuration does.
+    pub fn format_with_overrides(
+        &self,
+        path: &str,
+        text: &str,
+        range: Option<(u32, u32)>,
+        overrides: &Map<String, Value>,
+    ) -> Result<FormatOutcome, CallError> {
+        if range.is_some() && !self.plugin.supports_range_formatting() {
+            return Err(CallError::Unsupported("format_range"));
+        }
+        if let Some((start, end)) = range
+            && text.get(start as usize..end as usize).is_none()
+        {
+            return Err(CallError::InvalidRange { start, end });
+        }
+        let overrides = if overrides.is_empty() {
+            None
+        } else {
+            Some(to_json(overrides)?)
+        };
+        let id = self.registration.id as i32;
+        self.run(Work::Format, text, |instance| {
+            if let Some(overrides) = &overrides {
+                instance.write_shared(overrides)?;
+                instance.call::<(), ()>("set_override_config", ())?;
+            }
+            instance.write_input(path, None, text)?;
+            let code = match range {
+                Some((start, end)) => instance
+                    .call::<(i32, i32, i32), i32>("format_range", (id, start as i32, end as i32))?,
+                None => instance.call::<(i32,), i32>("format", (id,))?,
+            };
+            match code {
+                0 => Ok(FormatOutcome::Unchanged),
+                1 => {
+                    let bytes = instance.call_getter("get_formatted_text", ())?;
+                    Ok(FormatOutcome::Changed(validate_text_output(
+                        bytes,
+                        text.len(),
+                    )?))
+                }
+                2 => Err(instance.error_text()),
+                code => Err(invalid_code("format", code)),
+            }
+        })
+    }
+
+    /// Returns the syntax errors of a file as structured diagnostics.
+    ///
+    /// Uses `lint` with the `syntax` category when the plugin has the lint
+    /// extension, and `get_syntax_diagnostics` after `format` otherwise. A
+    /// plain dprint plugin reports a parse error as a failed format, which
+    /// this returns as [`CallError::Failure`].
+    pub fn syntax_diagnostics(&self, path: &str, text: &str) -> Result<Analysis, CallError> {
+        let capabilities = self.capabilities();
+        if capabilities.lint {
+            let request = LintRequest::default().with_categories(vec![AnalysisCategory::Syntax]);
+            // Rule diagnostics in the answer to a syntax request are dropped,
+            // so they can't block formatting as syntax errors.
+            let mut analysis = self.lint(path, text, &request)?.analysis;
+            analysis.diagnostics.retain(|diagnostic| {
+                diagnostic
+                    .category
+                    .as_deref()
+                    .is_none_or(|category| category == "parse")
+            });
+            return Ok(analysis);
+        }
+        let id = self.registration.id as i32;
+        let max = self.plugin.inner.limits().max_diagnostics;
+        self.run(Work::Format, text, |instance| {
+            instance.write_input(path, None, text)?;
+            let code = instance.call::<(i32,), i32>("format", (id,))?;
+            match code {
+                0 | 1 => {
+                    if code == 1 {
+                        instance.call_getter("get_formatted_text", ())?;
+                    }
+                    if capabilities.syntax_diagnostics {
+                        instance
+                            .analysis_getter("get_syntax_diagnostics", text, max)
+                            .map(|outcome| outcome.analysis)
+                    } else {
+                        Ok(Analysis::new())
+                    }
+                }
+                2 => {
+                    let error = instance.error_text();
+                    if capabilities.syntax_diagnostics {
+                        let analysis = instance
+                            .analysis_getter("get_syntax_diagnostics", text, max)?
+                            .analysis;
+                        if !analysis.diagnostics.is_empty() {
+                            return Ok(analysis);
+                        }
+                    }
+                    Err(error)
+                }
+                code => Err(invalid_code("format", code)),
+            }
+        })
+    }
+
+    /// Runs the plugin's lint rules and assist actions on a file.
+    ///
+    /// The host sets the `version` of the request it sends, and lowers its
+    /// `maxDiagnostics` to the host limit.
+    pub fn lint(
+        &self,
+        path: &str,
+        text: &str,
+        request: &LintRequest,
+    ) -> Result<LintOutcome, CallError> {
+        if !self.capabilities().lint {
+            return Err(CallError::Unsupported("lint"));
+        }
+        let id = self.registration.id as i32;
+        let (request, max) = self.request_json(request, text)?;
+        self.run(Work::Analysis, text, |instance| {
+            instance.write_input(path, Some(&request), text)?;
+            match instance.call::<(i32,), i32>("lint", (id,))? {
+                0 => Ok(LintOutcome::default()),
+                1 => instance.analysis_getter("get_lint_diagnostics", text, max),
+                2 => Err(instance.error_text()),
+                code => Err(invalid_code("lint", code)),
+            }
+        })
+    }
+
+    /// Applies the fixes selected by the request's `fixMode` to a file. The
+    /// request is sent as in [`Self::lint`].
+    pub fn fix_all(
+        &self,
+        path: &str,
+        text: &str,
+        request: &LintRequest,
+    ) -> Result<FixAllOutcome, CallError> {
+        if !self.capabilities().fix_all {
+            return Err(CallError::Unsupported("fix_all"));
+        }
+        let id = self.registration.id as i32;
+        let (request, max) = self.request_json(request, text)?;
+        self.run(Work::Analysis, text, |instance| {
+            instance.write_input(path, Some(&request), text)?;
+            match instance.call::<(i32,), i32>("fix_all", (id,))? {
+                0 => {
+                    let analysis = instance
+                        .analysis_getter("get_lint_diagnostics", text, max)?
+                        .analysis;
+                    Ok(FixAllOutcome {
+                        text: None,
+                        analysis,
+                    })
+                }
+                1 => {
+                    let bytes = instance.call_getter("get_fixed_text", ())?;
+                    let fixed = validate_text_output(bytes, text.len())?;
+                    let analysis = instance
+                        .analysis_getter("get_lint_diagnostics", &fixed, max)?
+                        .analysis;
+                    Ok(FixAllOutcome {
+                        text: Some(fixed),
+                        analysis,
+                    })
+                }
+                2 => Err(instance.error_text()),
+                code => Err(invalid_code("fix_all", code)),
+            }
+        })
+    }
+
+    /// Returns debug output for a file.
+    pub fn debug(&self, kind: DebugKind, path: &str, text: &str) -> Result<String, CallError> {
+        let capabilities = self.capabilities();
+        let (export, work, supported) = match kind {
+            DebugKind::Tree => ("debug_tree", Work::Analysis, capabilities.debug_tree),
+            DebugKind::FormatterIr => (
+                "debug_formatter_ir",
+                Work::Format,
+                capabilities.debug_formatter_ir,
+            ),
+        };
+        if !supported {
+            return Err(CallError::Unsupported(export));
+        }
+        let id = self.registration.id as i32;
+        let (request, _) = self.request_json(&LintRequest::default(), text)?;
+        self.run(work, text, |instance| {
+            instance.write_input(path, Some(&request), text)?;
+            match instance.call::<(i32,), i32>(export, (id,))? {
+                1 => {
+                    let bytes = instance.call_getter("get_debug_text", ())?;
+                    Ok(String::from_utf8_lossy(&bytes).into_owned())
+                }
+                2 => Err(instance.error_text()),
+                code => Err(invalid_code(export, code)),
+            }
+        })
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.plugin.inner.shape.capabilities
+    }
+
+    fn request_json(
+        &self,
+        request: &LintRequest,
+        text: &str,
+    ) -> Result<(Vec<u8>, usize), CallError> {
+        for range in &request.ranges {
+            let (start, end) = (range.start(), range.end());
+            if text.get(start as usize..end as usize).is_none() {
+                return Err(CallError::InvalidRange { start, end });
+            }
+        }
+        // The host always states the version it speaks, and the limit past
+        // which it drops diagnostics, so the guest can stop there.
+        let limit = u32::try_from(self.plugin.inner.limits().max_diagnostics).unwrap_or(u32::MAX);
+        let mut request = request.clone();
+        request.version = Some(self.plugin.inner.shape.lint_version.unwrap_or(1));
+        let max = request.max_diagnostics.map_or(limit, |own| own.min(limit));
+        request.max_diagnostics = Some(max);
+        Ok((to_json(&request)?, max as usize))
+    }
+
+    /// The memory limit of a call of kind `work` on `input_bytes` of input.
+    fn memory_for(&self, work: Work, input_bytes: usize) -> usize {
+        let per_byte = self.plugin.lint_info().map(|info| match work {
+            Work::Format => info.resolved_format_memory_per_input_byte(),
+            Work::Analysis => info.memory_per_input_byte,
+        });
+        self.plugin.inner.limits().memory_for_input(
+            self.plugin.inner.memory_floor(),
+            input_bytes,
+            per_byte,
+        )
+    }
+
+    fn run<R>(
+        &self,
+        work: Work,
+        text: &str,
+        job: impl Fn(&mut PluginInstance) -> Result<R, CallError> + Sync,
+    ) -> Result<R, CallError>
+    where
+        R: Send,
+    {
+        let limits = self.plugin.inner.limits();
+        if text.len() > limits.max_input_bytes {
+            return Err(CallError::InputTooLarge {
+                size: text.len(),
+                max: limits.max_input_bytes,
+            });
+        }
+        let memory = self.memory_for(work, text.len());
+        self.plugin
+            .inner
+            .run(Some(&*self.registration), memory, limits.call_deadline, job)
+    }
+}
+
+/// The kind of call, which decides the memory the guest gets per input byte.
+#[derive(Clone, Copy)]
+enum Work {
+    Format,
+    Analysis,
 }
 
 impl PluginInner {
@@ -518,6 +857,46 @@ impl PluginInstance {
         parse_json(&bytes)
     }
 
+    fn analysis_getter(
+        &mut self,
+        name: &'static str,
+        text: &str,
+        max: usize,
+    ) -> Result<LintOutcome, CallError> {
+        let bytes = self.call_getter(name, ())?;
+        if bytes.is_empty() {
+            return Ok(LintOutcome::default());
+        }
+        let analysis = parse_json(&bytes)?;
+
+        let (analysis, dropped) = validate_analysis(analysis, text, max)?;
+        Ok(LintOutcome { analysis, dropped })
+    }
+
+    fn error_text(&mut self) -> CallError {
+        match self.call_getter("get_error_text", ()) {
+            Ok(bytes) => CallError::Failure(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(error) => error,
+        }
+    }
+
+    /// Sends the input of a file operation: the path, then the lint request
+    /// when given, then the text.
+    fn write_input(
+        &mut self,
+        path: &str,
+        request: Option<&[u8]>,
+        text: &str,
+    ) -> Result<(), CallError> {
+        self.write_shared(path.as_bytes())?;
+        self.call::<(), ()>("set_file_path", ())?;
+        if let Some(request) = request {
+            self.write_shared(request)?;
+            self.call::<(), ()>("set_lint_request", ())?;
+        }
+        self.write_shared(text.as_bytes())
+    }
+
     /// Copies `bytes` into the guest's shared buffer.
     fn write_shared(&mut self, bytes: &[u8]) -> Result<(), CallError> {
         let len = i32::try_from(bytes.len()).map_err(|_| CallError::InputTooLarge {
@@ -583,6 +962,10 @@ fn instantiate_error(error: wasmtime::Error) -> LoadError {
 /// Converts a deadline to epoch ticks, at least one.
 fn ticks(deadline: Duration) -> u64 {
     (deadline.as_millis() / TICK.as_millis()).max(1) as u64
+}
+
+fn invalid_code(export: &str, code: i32) -> CallError {
+    CallError::InvalidOutput(format!("`{export}` returned the unknown code {code}"))
 }
 
 fn trap_error(error: wasmtime::Error) -> CallError {
