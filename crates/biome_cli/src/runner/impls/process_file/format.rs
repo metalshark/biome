@@ -3,12 +3,12 @@ use crate::diagnostics::StdinDiagnostic;
 use crate::runner::crawler::CrawlerContext;
 use crate::runner::diagnostics::{ResultExt, SkippedDiagnostic};
 use crate::runner::process_file::{
-    DiffKind, FileStatus, Message, ProcessFile, ProcessStdinFilePayload, WorkspaceFile,
+    FileStatus, Message, ProcessFile, ProcessStdinFilePayload, WorkspaceFile,
     print_stdin_diagnostics,
 };
 use biome_analyze::RuleCategoriesBuilder;
 use biome_console::{ConsoleExt, markup};
-use biome_diagnostics::{Diagnostic, DiagnosticExt, Error, PrintDiagnostic, Severity, category};
+use biome_diagnostics::{Diagnostic, DiagnosticExt, PrintDiagnostic, Severity, category};
 use biome_service::WorkspaceError;
 use biome_service::workspace::{
     FeaturesBuilder, FeaturesSupported, FileContent, FileFeaturesResult, IgnoreKind,
@@ -59,65 +59,11 @@ impl ProcessFile for FormatProcessFile {
             return Ok(FileStatus::Ignored);
         }
 
-        let output = result.output;
-        let diagnostics: Vec<_> = result
-            .diagnostics
-            .into_iter()
-            // Formatting is usually blocked by errors, so we want to print only diagnostics that
-            // Have error severity
-            .filter_map(|diagnostic| {
-                if diagnostic.severity() >= Severity::Error {
-                    Some(Error::from(diagnostic))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let content = if diagnostics.is_empty() {
-            String::new()
-        } else if execution.requires_write_access()
-            && let Some(output) = &output
-        {
-            // The diagnostics of a written file are about its formatted code.
-            output.clone()
-        } else {
-            workspace_file.input()?
-        };
-        ctx.push_message(Message::Diagnostics {
-            file_path: workspace_file.path.to_string(),
-            content,
-            diagnostics,
-            skipped_diagnostics: result.skipped_diagnostics as u32,
-            errors: result.errors,
-            warnings: result.warnings,
-            infos: result.infos,
-        });
-
-        if result.format_with_errors_disabled {
-            return Err(Message::from(
-                WorkspaceError::format_with_errors_disabled()
-                    .with_file_path(workspace_file.path.to_string()),
-            ));
-        }
-
         debug!(
             "Format output is different from input: {}",
-            output.is_some()
+            result.output.is_some()
         );
-        if let Some(output) = output {
-            if execution.requires_write_access() {
-                Ok(FileStatus::Changed(workspace_file.write_to_disk(output)?))
-            } else {
-                Ok(FileStatus::Message(Message::Diff {
-                    file_name: workspace_file.path.to_string(),
-                    old: workspace_file.input()?,
-                    new: output,
-                    diff_kind: DiffKind::Format,
-                }))
-            }
-        } else {
-            Ok(FileStatus::Unchanged)
-        }
+        workspace_file.finish_processing(ctx, result)
     }
 
     fn process_std_in(payload: ProcessStdinFilePayload) -> Result<(), CliDiagnostic> {

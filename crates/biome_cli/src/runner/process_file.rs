@@ -5,7 +5,7 @@ use crate::runner::diagnostics::{ResultExt, ResultIoExt, UnhandledDiagnostic};
 use crate::runner::execution::Execution;
 use biome_console::{Console, ConsoleExt};
 use biome_diagnostics::{
-    DiagnosticExt, DiagnosticTags, Error, PrintDiagnostic, Severity, category,
+    Diagnostic, DiagnosticExt, DiagnosticTags, Error, PrintDiagnostic, Severity, category,
 };
 use biome_fs::{BiomePath, File, FileSystem, OpenOptions, resolve_symbolic_link_target};
 use biome_languages::DocumentFileSource;
@@ -14,7 +14,7 @@ use biome_service::projects::ProjectKey;
 use biome_service::workspace::FileGuard;
 use biome_service::workspace::{
     FeaturesSupported, FileContent, FileExistsParams, FileFeaturesResult, IgnoreKind,
-    OpenFileParams, SupportKind, SupportsFeatureParams,
+    OpenFileParams, ProcessFileResult, SupportKind, SupportsFeatureParams,
 };
 use biome_service::{Workspace, WorkspaceError};
 
@@ -28,7 +28,7 @@ pub(crate) struct ChangedFile {
 #[derive(Debug)]
 pub(crate) enum FileStatus {
     /// File changed and it was a success
-    Changed(ChangedFile),
+    Changed(Option<ChangedFile>),
     /// File unchanged, and it was a success
     Unchanged,
     /// While handling the file, something happened
@@ -340,15 +340,96 @@ impl<'ctx, 'app> WorkspaceFile<'ctx, 'app> {
         self.guard().get_file_content()
     }
 
-    pub(crate) fn write_to_disk(&mut self, content: String) -> Result<ChangedFile, Error> {
-        self.file
-            .set_content(content.as_bytes())
-            .with_file_path(self.path.to_string())?;
-        Ok(ChangedFile {
-            path: self.path.clone(),
-            content,
-            version: self.file.file_version(),
-        })
+    pub(crate) fn finish_processing(
+        &mut self,
+        ctx: &impl CrawlerContext,
+        result: ProcessFileResult,
+    ) -> FileResult {
+        let format = ctx.execution().is_format();
+        let diagnostics: Vec<_> = result
+            .diagnostics
+            .into_iter()
+            .filter(|diagnostic| !format || diagnostic.severity() >= Severity::Error)
+            .map(Error::from)
+            .collect();
+        let has_diagnostics = !diagnostics.is_empty();
+        let report = |content| {
+            if format || has_diagnostics || result.skipped_diagnostics > 0 {
+                ctx.push_message(Message::Diagnostics {
+                    file_path: self.path.to_string(),
+                    content,
+                    diagnostics,
+                    skipped_diagnostics: result.skipped_diagnostics as u32,
+                    errors: result.errors,
+                    warnings: result.warnings,
+                    infos: result.infos,
+                });
+            }
+            if result.format_with_errors_disabled && !format {
+                ctx.push_message(Message::from(
+                    WorkspaceError::format_with_errors_disabled()
+                        .with_file_path(self.path.to_string()),
+                ));
+            }
+        };
+
+        let blocked = format && result.format_with_errors_disabled;
+        let status = if !blocked
+            && ctx.execution().requires_write_access()
+            && let Some(mut output) = result.output
+        {
+            let written = self
+                .file
+                .set_content(output.as_bytes())
+                .with_file_path(self.path.to_string());
+            let sync = written.is_ok()
+                && !result.format_with_errors_disabled
+                && ctx.synchronize_workspace();
+            // Diagnostics still refer to the transformed text if the write fails.
+            report(if !has_diagnostics {
+                String::new()
+            } else if sync {
+                output.clone()
+            } else {
+                std::mem::take(&mut output)
+            });
+            written?;
+            FileStatus::Changed(sync.then(|| ChangedFile {
+                path: self.path.clone(),
+                content: output,
+                version: self.file.file_version(),
+            }))
+        } else {
+            report(if has_diagnostics {
+                self.input()?
+            } else {
+                String::new()
+            });
+            if blocked {
+                return Err(Message::from(
+                    WorkspaceError::format_with_errors_disabled()
+                        .with_file_path(self.path.to_string()),
+                ));
+            }
+            if let Some(output) = result.output {
+                FileStatus::Message(Message::Diff {
+                    file_name: self.path.to_string(),
+                    old: self.input()?,
+                    new: output,
+                    diff_kind: DiffKind::Format,
+                })
+            } else {
+                FileStatus::Unchanged
+            }
+        };
+
+        if result.format_with_errors_disabled {
+            if let FileStatus::Message(diff) = status {
+                ctx.push_message(diff);
+            }
+            return Ok(FileStatus::Message(Message::Failure));
+        }
+        Ok(status)
     }
 }
 
@@ -428,13 +509,19 @@ mod tests {
         workspace: &'a dyn Workspace,
         project_key: ProjectKey,
         execution: TestExecution,
+        sync: bool,
+        messages: std::sync::Mutex<Vec<Message>>,
         interner: PathInterner,
         evaluated_paths: HashSet<BiomePath>,
         file_features: HashMap<BiomePath, FeaturesSupported>,
     }
 
     impl CrawlerContext for TestContext<'_> {
-        fn increment_changed(&self, _path: &BiomePath, _changed_file: ChangedFile) {}
+        fn synchronize_workspace(&self) -> bool {
+            self.sync
+        }
+
+        fn increment_changed(&self, _path: &BiomePath, _changed_file: Option<ChangedFile>) {}
 
         fn increment_unchanged(&self) {}
 
@@ -442,7 +529,9 @@ mod tests {
 
         fn increment_skipped(&self) {}
 
-        fn push_message(&self, _msg: Message) {}
+        fn push_message(&self, msg: Message) {
+            self.messages.lock().unwrap().push(msg);
+        }
 
         fn fs(&self) -> &dyn FileSystem {
             self.fs.as_ref()
@@ -530,6 +619,8 @@ mod tests {
             workspace: workspace.as_ref(),
             project_key,
             execution: TestExecution { write: false },
+            sync: false,
+            messages: Default::default(),
             interner,
             evaluated_paths: HashSet::default(),
             file_features: HashMap::default(),
@@ -544,6 +635,23 @@ mod tests {
             .unwrap();
 
         assert_eq!(content, SOURCE);
+    }
+
+    fn result_with_diagnostic(output: String) -> super::ProcessFileResult {
+        super::ProcessFileResult {
+            output: Some(output),
+            diagnostics: vec![biome_diagnostics::serde::Diagnostic::new(
+                super::UnhandledDiagnostic,
+            )],
+            format_with_errors_disabled: false,
+            applied_fixes: 1,
+            errors: 1,
+            warnings: 0,
+            infos: 0,
+            parse_errors: 0,
+            skipped_diagnostics: 0,
+            skipped_suggested_fixes: 0,
+        }
     }
 
     #[test]
@@ -565,11 +673,13 @@ mod tests {
         let path = BiomePath::new(&file_path);
 
         let (interner, _path_receiver) = PathInterner::new();
-        let ctx = TestContext {
+        let mut ctx = TestContext {
             fs: fs.clone(),
             workspace: workspace.as_ref(),
             project_key,
             execution: TestExecution { write: true },
+            sync: false,
+            messages: Default::default(),
             interner,
             evaluated_paths: HashSet::default(),
             file_features: HashMap::default(),
@@ -587,14 +697,50 @@ mod tests {
             })
             .unwrap();
 
-        let mut workspace_file = WorkspaceFile::new(&ctx, path.clone()).unwrap();
-        assert_eq!(workspace_file.input().unwrap(), SOURCE);
+        for sync in [false, true] {
+            ctx.sync = sync;
+            let mut workspace_file = WorkspaceFile::new(&ctx, path.clone()).unwrap();
+            assert_eq!(workspace_file.input().unwrap(), SOURCE);
 
-        let changed = workspace_file.write_to_disk(UPDATED.into()).unwrap();
-        assert_eq!(changed.path, path);
-        assert_eq!(changed.content.as_str(), UPDATED);
-        assert_eq!(changed.version, 1);
-        assert_eq!(workspace_file.input().unwrap(), SOURCE);
+            let output = UPDATED.to_string();
+            let ptr = output.as_ptr();
+            let status = workspace_file
+                .finish_processing(&ctx, result_with_diagnostic(output))
+                .unwrap();
+            let Message::Diagnostics { content, .. } = ctx.messages.lock().unwrap().pop().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(content, UPDATED);
+            if sync {
+                let FileStatus::Changed(Some(changed)) = status else {
+                    panic!()
+                };
+                assert_eq!(changed.path, path);
+                assert_eq!(changed.content, UPDATED);
+                assert_eq!(changed.content.as_ptr(), ptr);
+                assert_eq!(changed.version, 1);
+            } else {
+                assert!(matches!(status, FileStatus::Changed(None)));
+                assert_eq!(content.as_ptr(), ptr);
+            }
+            assert_eq!(workspace_file.input().unwrap(), SOURCE);
+        }
+
+        let mut workspace_file = WorkspaceFile {
+            guard: super::FileGuard::borrowed(ctx.workspace(), project_key, path.clone()).unwrap(),
+            file: fs.open(&file_path).unwrap(),
+            path,
+        };
+        let attempted = "const value = 3;";
+        let result =
+            workspace_file.finish_processing(&ctx, result_with_diagnostic(attempted.into()));
+        assert!(matches!(result, Err(Message::Error { .. })));
+        let Message::Diagnostics { content, .. } = ctx.messages.lock().unwrap().pop().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(content, attempted);
         drop(workspace_file);
 
         let mut disk_content = String::new();
@@ -623,6 +769,8 @@ mod tests {
             workspace: workspace.as_ref(),
             project_key,
             execution: TestExecution { write: false },
+            sync: false,
+            messages: Default::default(),
             interner,
             evaluated_paths: HashSet::default(),
             file_features: HashMap::default(),
