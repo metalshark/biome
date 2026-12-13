@@ -1,0 +1,21 @@
+[package]
+name                 = "biome_plugin_host"
+version.workspace    = true
+authors.workspace    = true
+edition.workspace    = true
+description          = "Loads and runs WebAssembly language plugins that implement dprint's plugin protocol"
+homepage.workspace   = true
+repository.workspace = true
+license.workspace    = true
+keywords.workspace   = true
+categories.workspace = true
+publish              = false
+
+[dependencies]
+wasmparser = { workspace = true }
+
+[dev-dependencies]
+wat = { workspace = true }
+
+[lints]
+workspace = true

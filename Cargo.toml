@@ -235,6 +235,8 @@ url                          = "2.5.8"
 uuid                         = "1.29.3"
 walkdir                      = "2.5.0"
 wasm-bindgen                 = "=0.2.117"
+wasmparser                   = { version = "0.254", default-features = false, features = ["std", "validate"] }
+wat                          = "1.254"
 web-time                     = "1.1.0"
 windows                      = "0.62.2"
 yastl                        = "0.1.2"
