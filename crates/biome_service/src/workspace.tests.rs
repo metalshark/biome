@@ -1629,3 +1629,97 @@ fn rule_plugins_refuse_language_plugin_fields() {
         "{error:?}"
     );
 }
+
+#[cfg(feature = "lang_html")]
+#[test]
+fn removing_html_settings_restores_default_component_support() {
+    let mut workspace = crate::LocalWorkspace::new(
+        Arc::new(MemoryFileSystem::default()),
+        crossbeam::channel::unbounded().0,
+        tokio::sync::watch::channel(super::ServiceNotification::IndexUpdated).0,
+        Arc::new(super::NoopQueryProvider {}),
+        None,
+    );
+    workspace.use_lsp_database();
+    let OpenProjectResult { project_key } = workspace
+        .open_project(OpenProjectParams {
+            path: BiomePath::new("/project"),
+            open_uninitialized: true,
+        })
+        .unwrap();
+    for (index, enabled) in [true, false, true].into_iter().enumerate() {
+        workspace
+            .update_settings(UpdateSettingsParams {
+                project_key,
+                workspace_directory: Some(BiomePath::new("/project")),
+                configuration: Configuration {
+                    html: enabled.then(|| biome_configuration::HtmlConfiguration {
+                        experimental_full_support_enabled: Some(true.into()),
+                        formatter: Some(biome_configuration::html::HtmlFormatterConfiguration {
+                            indent_script_and_style: Some(true.into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                extended_configurations: vec![],
+                module_graph_resolution_kind: ModuleGraphResolutionKind::None,
+            })
+            .unwrap();
+        for (path, document_file_source) in [
+            (BiomePath::new("/project/App.vue"), None),
+            (
+                BiomePath::new_virtual("untitled:Vue-1"),
+                Some(DocumentFileSource::Js(JsFileSource::vue())),
+            ),
+        ] {
+            if index == 0 {
+                workspace
+                    .open_file(OpenFileParams {
+                        project_key,
+                        path: path.clone(),
+                        content: FileContent::FromClient {
+                            content: "<script>\nconst x=1\n</script>\n<p>Hello</p>".into(),
+                            version: 1,
+                        },
+                        document_file_source,
+                        persist_node_cache: true,
+                        inline_config: None,
+                        editor_features: None,
+                    })
+                    .unwrap();
+            }
+            let result = workspace
+                .file_features(super::SupportsFeatureParams {
+                    project_key,
+                    path: path.clone(),
+                    features: super::FeaturesBuilder::new().with_formatter().build(),
+                    inline_config: None,
+                    skip_ignore_check: false,
+                    not_requested_features: super::FeaturesBuilder::new().build(),
+                    ignore_kind: super::IgnoreKind::Ancestors,
+                })
+                .unwrap();
+            let formatted = workspace
+                .format_file(super::FormatFileParams {
+                    project_key,
+                    path: path.clone(),
+                    inline_config: None,
+                })
+                .unwrap();
+            assert_eq!(
+                formatted.as_code().contains("<script>"),
+                enabled,
+                "{formatted:?}"
+            );
+            if !enabled {
+                assert_eq!(formatted.as_code().trim_end(), "const x = 1;");
+            }
+            assert_eq!(
+                result.features_supported.supports_full_html_support(),
+                enabled
+            );
+        }
+    }
+}
