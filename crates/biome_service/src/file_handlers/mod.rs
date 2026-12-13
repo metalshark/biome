@@ -18,6 +18,8 @@ pub(crate) mod javascript;
 pub(crate) mod json;
 #[cfg(feature = "lang_md")]
 pub(crate) mod md;
+#[cfg(feature = "language_plugin")]
+pub(crate) mod plugin;
 #[cfg(all(feature = "lang_js", feature = "lang_html"))]
 pub mod svelte;
 mod unknown;
@@ -1470,6 +1472,8 @@ pub(crate) struct Features {
     markdown: md::MarkdownFileHandler,
     #[cfg(feature = "lang_yaml")]
     yaml: yaml::YamlFileHandler,
+    #[cfg(feature = "language_plugin")]
+    plugin: plugin::PluginFileHandler,
     ignore: IgnoreFileHandler,
 }
 
@@ -1498,6 +1502,8 @@ impl Features {
             ignore: IgnoreFileHandler {},
             #[cfg(feature = "lang_yaml")]
             yaml: yaml::YamlFileHandler {},
+            #[cfg(feature = "language_plugin")]
+            plugin: plugin::PluginFileHandler,
             unknown: UnknownFileHandler::default(),
         }
     }
@@ -1558,6 +1564,8 @@ impl Features {
             DocumentFileSource::Markdown(_) => self.markdown.capabilities(),
             #[cfg(feature = "lang_yaml")]
             DocumentFileSource::Yaml(_) => self.yaml.capabilities(),
+            #[cfg(feature = "language_plugin")]
+            DocumentFileSource::Plugin(_) => self.plugin.capabilities(),
             DocumentFileSource::Ignore => self.ignore.capabilities(),
             DocumentFileSource::Unknown => self.unknown.capabilities(),
             #[expect(
@@ -1590,6 +1598,8 @@ impl Features {
             DocumentFileSource::Markdown(_) => self.markdown.capabilities(),
             #[cfg(feature = "lang_yaml")]
             DocumentFileSource::Yaml(_) => self.yaml.capabilities(),
+            #[cfg(feature = "language_plugin")]
+            DocumentFileSource::Plugin(_) => self.plugin.capabilities(),
             DocumentFileSource::Ignore => self.ignore.capabilities(),
             DocumentFileSource::Unknown => self.unknown.capabilities(),
             #[expect(

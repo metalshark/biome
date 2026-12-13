@@ -98,6 +98,7 @@ biome_module_graph           = { path = "./crates/biome_module_graph", version =
 biome_module_replacements    = { path = "./crates/biome_module_replacements", version = "0.7.3" }
 biome_package                = { path = "./crates/biome_package", version = "0.7.3" }
 biome_parser                 = { path = "./crates/biome_parser", version = "0.7.3" }
+biome_plugin_host            = { path = "./crates/biome_plugin_host", version = "0.7.3" }
 biome_plugin_loader          = { path = "./crates/biome_plugin_loader", version = "0.7.3" }
 biome_plugin_types           = { git = "https://github.com/metalshark/biome-plugin-sdk", rev = "8a129251296c229e5bd5cf9436a41f5a97e9d7cb" }
 biome_project_layout         = { path = "./crates/biome_project_layout", version = "0.7.3" }

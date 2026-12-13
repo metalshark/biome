@@ -90,7 +90,13 @@ lang_yaml       = [
 ]
 # Language plugins are still in development: like MDX, the feature isn't part
 # of `stable`.
-language_plugin = ["biome_languages/lang_plugin"]
+language_plugin = [
+  "dep:biome_plugin_host",
+  "dep:biome_plugin_types",
+  "biome_languages/lang_plugin",
+  "biome_plugin_host/engine",
+  "plugins",
+]
 md_embeds       = ["lang_css", "lang_graphql", "lang_grit", "lang_html", "lang_js", "lang_json", "lang_md", "lang_yaml"]
 # TODO does it need lang_js, lang_html and lang_css? To verify
 module_graph    = ["dep:biome_frameworks", "dep:biome_module_graph"]
@@ -210,7 +216,9 @@ biome_markdown_syntax    = { workspace = true, optional = true }
 biome_module_graph       = { workspace = true, features = ["serde"], optional = true }
 biome_package            = { workspace = true }
 biome_parser             = { workspace = true, features = ["db"] }
+biome_plugin_host        = { workspace = true, optional = true }
 biome_plugin_loader      = { workspace = true, optional = true }
+biome_plugin_types       = { workspace = true, optional = true }
 biome_project_layout     = { workspace = true }
 biome_resolver           = { workspace = true }
 biome_rowan              = { workspace = true, features = ["serde"] }
@@ -246,6 +254,7 @@ web-time                 = { workspace = true }
 
 [dev-dependencies]
 biome_configuration = { path = "../biome_configuration", features = ["test-utils"] }
+biome_plugin_host   = { path = "../biome_plugin_host", features = ["testing"] }
 biome_service       = { path = ".", features = ["testing"] }
 divan               = { workspace = true }
 insta               = { workspace = true }

@@ -1590,6 +1590,7 @@ fn update_settings_with_plugin(
         .map(drop)
 }
 
+#[cfg(not(feature = "language_plugin"))]
 #[test]
 fn language_plugins_need_the_feature() {
     let fs = MemoryFileSystem::default();

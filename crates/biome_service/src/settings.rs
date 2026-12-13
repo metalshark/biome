@@ -117,6 +117,9 @@ pub struct Settings {
     /// Plugin settings.
     #[cfg(feature = "plugins")]
     pub plugins: Plugins,
+    /// The language plugins loaded from `plugins`.
+    #[cfg(feature = "language_plugin")]
+    pub language_plugins: crate::file_handlers::plugin::LanguagePlugins,
     /// overrides
     pub override_settings: OverrideSettings,
     /// The VCS settings of the project
@@ -916,7 +919,7 @@ impl<'a> SettingsHandle<'a, SettingsEditorState> {
         self.as_ref().configuration_provider.clone()
     }
 
-    fn effective_settings(&self) -> &Settings {
+    pub(crate) fn effective_settings(&self) -> &Settings {
         self.query().effective_settings(self.as_ref())
     }
 

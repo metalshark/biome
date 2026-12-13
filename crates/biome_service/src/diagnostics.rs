@@ -112,6 +112,11 @@ pub enum WorkspaceError {
 
     /// Emitted when the rust gate feature isn't enabled
     FeatureNotEnabled(FeatureNotEnabledDiagnostic),
+
+    /// A language plugin failed, or reported an error, while processing a
+    /// file.
+    #[cfg(feature = "language_plugin")]
+    LanguagePlugin(LanguagePluginError),
 }
 
 impl WorkspaceError {
@@ -831,7 +836,11 @@ impl Diagnostic for PluginErrors {
     fn description(&self, fmt: &mut Formatter<'_>) -> fmt::Result {
         fmt.write_str("Error(s) during loading of plugins:")?;
         for diagnostic in &self.diagnostics {
-            write!(fmt, "\n{diagnostic}")?;
+            write!(
+                fmt,
+                "\n{}{diagnostic}",
+                severity_label(diagnostic.severity())
+            )?;
         }
         Ok(())
     }
@@ -842,6 +851,7 @@ impl Diagnostic for PluginErrors {
         for diagnostic in &self.diagnostics {
             fmt.write_str("\n")?;
 
+            fmt.write_str(severity_label(diagnostic.severity()))?;
             if let Some(biome_diagnostics::Resource::File(path)) = diagnostic.location().resource {
                 fmt.write_markup(markup!(<Emphasis>{path}</Emphasis>": "))?;
             }
@@ -850,6 +860,18 @@ impl Diagnostic for PluginErrors {
         }
 
         Ok(())
+    }
+}
+
+/// Marks a diagnostic below an error in a list that is reported as one
+/// error, so it doesn't read as an error itself.
+#[cfg(feature = "plugins")]
+fn severity_label(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Hint => "(hint) ",
+        Severity::Information => "(information) ",
+        Severity::Warning => "(warning) ",
+        Severity::Error | Severity::Fatal => "",
     }
 }
 
@@ -905,6 +927,22 @@ pub struct WatchError {
 pub struct ConfigurationOutsideProject {
     pub config_path: String,
     pub working_directory: String,
+}
+
+/// A language plugin failed, or reported an error, while processing a file.
+#[cfg(feature = "language_plugin")]
+#[derive(Debug, Diagnostic, Serialize, Deserialize)]
+#[diagnostic(
+    category = "plugin",
+    severity = Error,
+    message(
+        message("The language plugin "<Emphasis>{self.plugin}</Emphasis>" couldn't process the file: "{self.reason}),
+        description = "The language plugin {plugin} couldn't process the file: {reason}",
+    ),
+)]
+pub struct LanguagePluginError {
+    pub(crate) plugin: String,
+    pub(crate) reason: String,
 }
 
 #[derive(Debug, Diagnostic, Serialize, Deserialize)]

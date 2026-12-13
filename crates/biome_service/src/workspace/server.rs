@@ -2102,6 +2102,7 @@ impl WorkspaceServerWithDb<'_> {
 
         for plugin_config in plugins.iter() {
             if plugin_config.is_language_plugin() {
+                #[cfg(not(feature = "language_plugin"))]
                 diagnostics.push(PluginDiagnostic::unsupported_rule_format(
                     biome_console::markup! {
                         "The plugin "<Emphasis>{plugin_config.path()}</Emphasis>" is a language plugin. Language plugins need a build of Biome with the experimental language plugin feature."
@@ -4032,6 +4033,15 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             normalize_css_globals(&mut configuration, &base);
         }
 
+        // Project reloads start from the previous settings. An omitted plugin
+        // list must not keep a removed formatter active on open files.
+        #[cfg(feature = "language_plugin")]
+        if configuration.plugins.is_none() {
+            settings
+                .plugins
+                .0
+                .retain(|plugin| !plugin.is_language_plugin());
+        }
         settings.merge_with_configuration(
             configuration,
             workspace_directory.clone(),
@@ -4082,15 +4092,27 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             if has_errors {
                 return Err(WorkspaceError::plugin_errors(plugin_diagnostics));
             }
+            #[cfg(feature = "language_plugin")]
+            {
+                let (language_plugins, language_diagnostics) =
+                    crate::file_handlers::plugin::load_language_plugins(
+                        self.fs.as_ref(),
+                        &plugin_base_path,
+                        &settings,
+                    );
+                if language_diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.severity() >= Severity::Error)
+                {
+                    return Err(WorkspaceError::plugin_errors(language_diagnostics));
+                }
+                settings.language_plugins = language_plugins;
+                diagnostics.extend(language_diagnostics.into_iter().map(Into::into));
+            }
             self.plugin_caches
                 .pin()
                 .insert(plugin_base_path, plugin_cache);
-            diagnostics.extend(
-                plugin_diagnostics
-                    .into_iter()
-                    .map(Into::into)
-                    .collect::<Vec<_>>(),
-            );
+            diagnostics.extend(plugin_diagnostics.into_iter().map(Into::into));
         }
 
         if !is_root {
