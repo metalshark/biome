@@ -1,7 +1,7 @@
 use crate::runner::collector::Collector;
 use crate::runner::diagnostics::{CIFormatDiffDiagnostic, ContentDiffAdvice, FormatDiffDiagnostic};
 use crate::runner::execution::Execution;
-use crate::runner::process_file::{DiffKind, Message, MessageStat};
+use crate::runner::process_file::{Message, MessageStat};
 use biome_diagnostics::{DiagnosticExt, DiagnosticTags, Error, Resource, Severity};
 use camino::{Utf8Path, Utf8PathBuf};
 use crossbeam::channel::Receiver;
@@ -281,7 +281,6 @@ impl Collector for DefaultCollector {
                     file_name,
                     old,
                     new,
-                    diff_kind,
                 } => {
                     let file_path = self.to_relative_file_path(&file_name);
                     // A diff is an error in CI mode and in format/check command in non-write mode
@@ -303,7 +302,6 @@ impl Collector for DefaultCollector {
                         continue;
                     }
                     if self.should_collect() {
-                        let DiffKind::Format = diff_kind;
                         let diff = ContentDiffAdvice {
                             old: old.clone(),
                             new,

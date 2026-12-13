@@ -4,7 +4,7 @@ use crate::cli_options::CliOptions;
 use crate::runner::execution::{AnalyzerSelectors, Execution, VcsTargeted};
 use crate::runner::impls::commands::traversal::{LoadEditorConfig, TraversalCommand};
 use crate::runner::impls::executions::summary_verb::SummaryVerbExecution;
-use crate::runner::impls::process_file::check::CheckProcessFile;
+use crate::runner::impls::process_file::lint_and_assist::LintAssistProcessFile;
 use biome_configuration::analyzer::AnalyzerSelector;
 use biome_configuration::analyzer::LinterEnabled;
 use biome_configuration::analyzer::assist::{AssistConfiguration, AssistEnabled};
@@ -186,7 +186,7 @@ impl LoadEditorConfig for CheckCommandPayload {
 }
 
 impl TraversalCommand for CheckCommandPayload {
-    type ProcessFile = CheckProcessFile;
+    type ProcessFile = LintAssistProcessFile;
 
     fn command_name(&self) -> &'static str {
         "check"
