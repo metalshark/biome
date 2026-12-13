@@ -210,8 +210,37 @@ impl Project {
             .map(|printed| printed.into_code())
     }
 
-    /// Whether the formatter is enabled for `path`.
+    fn format_write(&self, path: &str, content: FileContent) -> Option<String> {
+        self.workspace
+            .process_file(crate::workspace::ProcessFileParams {
+                project_key: self.project_key,
+                path: BiomePath::new(path),
+                content,
+                categories: biome_analyze::RuleCategoriesBuilder::default()
+                    .with_syntax()
+                    .build(),
+                only: vec![],
+                skip: vec![],
+                enabled_rules: vec![],
+                fix_file_mode: None,
+                suppression_reason: None,
+                format: true,
+                write: true,
+                include_code_fix: false,
+                max_diagnostics: None,
+                diagnostic_level: Severity::Hint,
+                enforce_assist: false,
+                skip_parse_errors: false,
+            })
+            .unwrap()
+            .output
+    }
+
     fn formats(&self, path: &str) -> bool {
+        self.format_features(path).supports_format()
+    }
+
+    fn format_features(&self, path: &str) -> crate::workspace::FeaturesSupported {
         self.workspace
             .file_features(SupportsFeatureParams {
                 project_key: self.project_key,
@@ -224,7 +253,6 @@ impl Project {
             })
             .unwrap()
             .features_supported
-            .supports_format()
     }
 }
 
@@ -627,6 +655,135 @@ fn plugins(paths: &[&str]) -> Configuration {
                 .collect(),
         )),
         ..Default::default()
+    }
+}
+
+#[test]
+fn plugin_replaces_only_the_builtin_formatter() {
+    let path = "/project/test.ts";
+    let mut guest = keyed_guest("svcformatter", "ts");
+    guest.set_suffix(b"// formatted\n");
+    let project = project_with_modules(
+        &[
+            ("/project/plugin.wasm", &guest),
+            (
+                "/project/after.wasm",
+                &additive_guest("svctsafter", "ts", "// after\n"),
+            ),
+        ],
+        &[(path, "if(true){debugger;}\n")],
+        plugins(&["./plugin.wasm", "./after.wasm"]),
+    )
+    .unwrap();
+    project.open(path);
+    let expected = "if(true){debugger;}\n// formatted\n// after\n";
+    assert_eq!(project.format(path).unwrap(), expected);
+    assert!(project.diagnostics(path).iter().any(|diagnostic| {
+        diagnostic
+            .category()
+            .is_some_and(|category| category.name() == "lint/suspicious/noDebugger")
+    }));
+    let range = project
+        .workspace
+        .format_range(crate::workspace::FormatRangeParams {
+            project_key: project.project_key,
+            path: BiomePath::new(path),
+            range: biome_rowan::TextRange::new(0.into(), 1.into()),
+            inline_config: None,
+        })
+        .unwrap();
+    assert_eq!(range.as_code(), expected);
+}
+
+#[test]
+fn unchanged_exact_name_match_skips_extension_and_native_formatters() {
+    let path = "/project/special.json";
+    let input = "{\"a\":1}\n";
+    let mut extension = keyed_guest("svcformatter", "json");
+    extension.set_suffix(b"unexpected");
+    let mut exact = keyed_guest("svcbyname", "json");
+    exact.add(
+        "matching",
+        br#"{"fileExtensions":[],"fileNames":["special.json"]}"#,
+    );
+    let project = project_with_modules(
+        &[
+            ("/project/extension.wasm", &extension),
+            ("/project/exact.wasm", &exact),
+        ],
+        &[(path, input)],
+        plugins(&["./extension.wasm", "./exact.wasm"]),
+    )
+    .unwrap();
+    project.open(path);
+    assert_eq!(project.format(path).unwrap(), input);
+}
+
+#[test]
+fn disabled_exact_formatter_falls_back_to_the_extension() {
+    let path = "/project/special.json";
+    let mut extension = keyed_guest("svcformatter", "json");
+    extension.set_suffix(b"[extension]");
+    let mut exact = keyed_guest("svcbyname", "json");
+    exact.add("matching", br#"{"fileNames":["special.json"]}"#);
+    let project = project_with_modules(
+        &[
+            ("/project/extension.wasm", &extension),
+            ("/project/exact.wasm", &exact),
+        ],
+        &[(path, "{}")],
+        Configuration {
+            plugins: Some(Plugins(vec![
+                PluginConfiguration::PathWithOptions(PluginWithOptions {
+                    path: "./exact.wasm".into(),
+                    formatter: Some(PluginToolSwitch {
+                        enabled: Some(false),
+                    }),
+                    ..Default::default()
+                }),
+                PluginConfiguration::Path("./extension.wasm".into()),
+            ])),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    project.open(path);
+    assert_eq!(project.format(path).unwrap(), "{}[extension]");
+}
+
+#[test]
+fn process_file_uses_the_enabled_formatter_for_builtin_files() {
+    let path = "/project/test.json";
+    let guest = keyed_guest("svcformatter", "json");
+    for (native, plugin, expected) in [
+        (true, None, "{\"a\":1}\n"),
+        (true, Some(false), "{ \"a\": 1 }\n"),
+        (false, Some(true), "{\"a\":1}\n"),
+    ] {
+        let project = project_with(
+            &guest,
+            &[(path, "{\"a\":1}")],
+            Configuration {
+                formatter: Some(biome_configuration::FormatterConfiguration {
+                    enabled: Some(native.into()),
+                    ..Default::default()
+                }),
+                plugins: Some(Plugins(vec![PluginConfiguration::PathWithOptions(
+                    PluginWithOptions {
+                        formatter: plugin.map(|enabled| PluginToolSwitch {
+                            enabled: Some(enabled),
+                        }),
+                        ..entry()
+                    },
+                )])),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        project.open(path);
+        assert!(project.formats(path));
+        let result = project.format_write(path, FileContent::FromServer);
+        assert_eq!(result.as_deref(), Some(expected));
     }
 }
 

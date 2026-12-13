@@ -211,12 +211,12 @@ impl FeaturesSupported {
         let formatter_enabled = capabilities.enabled_for_path.formatter;
         if let Some(formatter_enabled) = formatter_enabled {
             let formatter_enabled = formatter_enabled(path, settings);
-            // Additive language plugins format the file even when its
+            // Language plugins can format the file even when its
             // language's formatter is off.
             #[cfg(feature = "language_plugin")]
             let formatter_enabled = formatter_enabled
-                || crate::file_handlers::plugin::additive_formats(
-                    settings.as_ref(),
+                || crate::file_handlers::plugin::plugin_formats(
+                    settings.effective_settings(),
                     path,
                     language,
                 );

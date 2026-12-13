@@ -1898,23 +1898,15 @@ impl WorkspaceServerWithDb<'_> {
             .format
             .ok_or_else(self.build_capability_error(path))?;
         #[cfg(feature = "language_plugin")]
-        // A plugin language file is formatted by its file handler, which
-        // runs only the plugins with the formatter on.
-        if !matches!(state.file_source, DocumentFileSource::Plugin(_))
-            && crate::file_handlers::plugin::only_additive_plugins_format(
-                &capabilities,
-                settings,
-                path.as_path(),
-                state.file_source,
-            )
-        {
-            return crate::file_handlers::plugin::format_after_builtin(
-                settings.effective_settings(),
-                path.as_path(),
-                state.file_source,
-                &state.parsed.send_node(&state.db).into_source_text(),
-            )
-            .map(|result| result.map(|code| (code, true)));
+        if let Some(code) = crate::file_handlers::plugin::format_instead_of_builtin(
+            &capabilities,
+            settings,
+            path.as_path(),
+            state.file_source,
+            || state.parsed.send_node(&state.db).into_source_text(),
+            None,
+        )? {
+            return Ok(Some((code.into_code(), true)));
         }
         let embedded_nodes: Vec<_> = state.iter_snippets().collect();
         let printed = if embedded_nodes.is_empty() {
@@ -5201,29 +5193,15 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             self.settings_handle_with_query(&settings, EditorFeatures::default(), query_context);
 
         #[cfg(feature = "language_plugin")]
-        // A plugin language file is formatted by its file handler, which
-        // runs only the plugins with the formatter on.
-        if !matches!(document_file_source, DocumentFileSource::Plugin(_))
-            && crate::file_handlers::plugin::only_additive_plugins_format(
-                &capabilities,
-                &settings,
-                path.as_path(),
-                document_file_source,
-            )
-        {
-            let code = parse.text(&*workspace_db).to_string();
-            let formatted = crate::file_handlers::plugin::format_after_builtin(
-                settings.effective_settings(),
-                path.as_path(),
-                document_file_source,
-                &code,
-            )?;
-            return Ok(Printed::new(
-                formatted.unwrap_or(code),
-                None,
-                Vec::new(),
-                Vec::new(),
-            ));
+        if let Some(code) = crate::file_handlers::plugin::format_instead_of_builtin(
+            &capabilities,
+            &settings,
+            path.as_path(),
+            document_file_source,
+            || parse.text(&*workspace_db).to_string(),
+            None,
+        )? {
+            return Ok(code);
         }
 
         let printed = if embedded_nodes.is_empty() {
@@ -5293,6 +5271,17 @@ impl Workspace for WorkspaceServerWithDb<'_> {
         );
         let settings =
             self.settings_handle_with_query(&settings, EditorFeatures::default(), query_context);
+        #[cfg(feature = "language_plugin")]
+        if let Some(printed) = crate::file_handlers::plugin::format_instead_of_builtin(
+            &capabilities,
+            &settings,
+            path.as_path(),
+            document_file_source,
+            || parse.text(&*workspace_db).to_string(),
+            Some(range),
+        )? {
+            return Ok(printed);
+        }
         // Only additive plugins format the file, and they format whole files.
         #[cfg(feature = "language_plugin")]
         if crate::file_handlers::plugin::only_additive_plugins_format(
@@ -5351,9 +5340,8 @@ impl Workspace for WorkspaceServerWithDb<'_> {
         );
         let settings =
             self.settings_handle_with_query(&settings, EditorFeatures::default(), query_context);
-        // Only additive plugins format the file, and they format whole files.
         #[cfg(feature = "language_plugin")]
-        if crate::file_handlers::plugin::only_additive_plugins_format(
+        if crate::file_handlers::plugin::plugins_handle_formatting(
             &capabilities,
             &settings,
             path.as_path(),

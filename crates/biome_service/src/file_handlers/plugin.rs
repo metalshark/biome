@@ -83,6 +83,25 @@ fn is_script_only_component(path: &Utf8Path, source: DocumentFileSource) -> bool
 }
 
 impl LanguagePlugins {
+    fn formatter_for(&self, settings: &Settings, path: &Utf8Path) -> Option<&LanguagePlugin> {
+        let name = path.file_name()?;
+        let extension = path.extension();
+        let mut fallback = None;
+        for plugin in self.languages.iter().take_while(|plugin| !plugin.additive) {
+            if plugin.language.claims_file_name(name) {
+                if formatter_on(settings, path, Some(plugin)) {
+                    return Some(plugin);
+                }
+            } else if fallback.is_none()
+                && extension.is_some_and(|ext| plugin.language.claims_extension(ext))
+                && formatter_on(settings, path, Some(plugin))
+            {
+                fallback = Some(plugin);
+            }
+        }
+        fallback
+    }
+
     /// Global detection includes claims from other projects. Prefer local
     /// exact names, then extensions, then additive fallbacks.
     fn resolve(&self, path: &Utf8Path) -> Option<&LanguagePlugin> {
@@ -885,13 +904,32 @@ fn format_with<'a>(
     Ok(formatted)
 }
 
-/// Whether an additive plugin formats the file at `path`, so that the file is
-/// formatted even when the formatter of its language is off.
-pub(crate) fn additive_formats(
+fn overriding_formatter<'a>(
+    settings: &'a Settings,
+    path: &Utf8Path,
+    source: DocumentFileSource,
+) -> Option<&'a LanguagePlugin> {
+    let languages = &settings.language_plugins.languages;
+    if languages.is_empty()
+        || matches!(source, DocumentFileSource::Plugin(_))
+        || is_script_only_component(path, source)
+    {
+        return None;
+    }
+    settings.language_plugins.formatter_for(settings, path)
+}
+
+/// An enabled plugin can format a file even when its native formatter is off.
+pub(crate) fn plugin_formats(
     settings: &Settings,
     path: &Utf8Path,
     file_source: DocumentFileSource,
 ) -> bool {
+    overriding_formatter(settings, path, file_source).is_some()
+        || additive_formats(settings, path, file_source)
+}
+
+fn additive_formats(settings: &Settings, path: &Utf8Path, file_source: DocumentFileSource) -> bool {
     !settings.language_plugins.additive.is_empty()
         && !is_script_only_component(path, file_source)
         && settings
@@ -901,19 +939,56 @@ pub(crate) fn additive_formats(
             .any(|plugin| plugin.claims(path) && formatter_on(settings, path, Some(plugin)))
 }
 
-/// Whether only additive plugins format the file at `path`: they format it,
-/// and its language, or the plugin of its language, has the formatter off.
+pub(crate) fn plugins_handle_formatting(
+    capabilities: &Capabilities,
+    settings: &SettingsWithEditor,
+    path: &Utf8Path,
+    source: DocumentFileSource,
+) -> bool {
+    overriding_formatter(settings.effective_settings(), path, source).is_some()
+        || only_additive_plugins_format(capabilities, settings, path, source)
+}
+
 pub(crate) fn only_additive_plugins_format(
     capabilities: &Capabilities,
     settings: &SettingsWithEditor,
     path: &Utf8Path,
     file_source: DocumentFileSource,
 ) -> bool {
-    additive_formats(settings.as_ref(), path, file_source)
+    additive_formats(settings.effective_settings(), path, file_source)
         && capabilities
             .enabled_for_path
             .formatter
             .is_some_and(|enabled| !enabled(path, settings))
+}
+
+/// Keep the native parse for diagnostics, but give the formatter the original
+/// source. An unchanged plugin result must also skip the native formatter.
+pub(crate) fn format_instead_of_builtin(
+    capabilities: &Capabilities,
+    settings: &SettingsWithEditor,
+    path: &Utf8Path,
+    source: DocumentFileSource,
+    text: impl FnOnce() -> String,
+    range: Option<TextRange>,
+) -> Result<Option<Printed>, WorkspaceError> {
+    if matches!(source, DocumentFileSource::Plugin(_)) {
+        return Ok(None);
+    }
+    let effective = settings.effective_settings();
+    if let Some(plugin) = overriding_formatter(effective, path, source) {
+        return match range {
+            Some(range) => format_range_text(plugin, effective, path, text(), range),
+            None => format_text(plugin, effective, path, text()).map(printed),
+        }
+        .map(Some);
+    }
+    if range.is_none() && only_additive_plugins_format(capabilities, settings, path, source) {
+        let code = text();
+        let formatted = format_after_builtin(effective, path, source, &code)?;
+        return Ok(Some(printed(formatted.unwrap_or(code))));
+    }
+    Ok(None)
 }
 
 /// Formats `code`, the output of Biome's formatter for the file at `path`,
@@ -953,22 +1028,37 @@ fn format_range(
     let plugin = plugin_for(settings.as_ref(), source, path.as_path())
         .ok_or_else(|| missing_plugin(source, path))?;
     let text = parse.tree::<PluginRoot>(&workspace_db).text();
+    format_range_text(
+        plugin,
+        settings.effective_settings(),
+        path.as_path(),
+        text,
+        range,
+    )
+}
+
+fn format_range_text(
+    plugin: &LanguagePlugin,
+    settings: &Settings,
+    path: &Utf8Path,
+    text: String,
+    range: TextRange,
+) -> Result<Printed, WorkspaceError> {
     if !plugin.plugin.plugin().supports_range_formatting()
         || range == TextRange::up_to(TextSize::of(text.as_str()))
     {
         // A plugin that can't format a range formats the whole file, as
         // `format` does.
-        return format_text(plugin, settings.effective_settings(), path.as_path(), text)
-            .map(printed);
+        return format_text(plugin, settings, path, text).map(printed);
     }
     // Additive plugins format whole files only, so they don't run on a range.
     let outcome = plugin
         .plugin
         .format_with_overrides(
-            &guest_path(settings.as_ref(), path.as_path()),
+            &guest_path(settings, path),
             &text,
             Some((u32::from(range.start()), u32::from(range.end()))),
-            &override_config(plugin, settings.effective_settings(), path.as_path()),
+            &override_config(plugin, settings, path),
         )
         .map_err(|error| plugin.error(error))?;
     Ok(printed(match outcome {
