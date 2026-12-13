@@ -12,19 +12,23 @@ categories.workspace = true
 publish              = false
 
 [features]
+# Compiles the WebAssembly runtime. Without it the crate only inspects modules.
+engine  = ["dep:parking_lot", "dep:wasmtime"]
 # A configurable WAT test plugin, for tests of code that embeds the host.
 testing = ["dep:wat"]
 
 [dependencies]
 biome_plugin_types = { workspace = true }
 biome_rowan        = { workspace = true }
+parking_lot        = { workspace = true, optional = true }
 serde              = { workspace = true }
 serde_json         = { workspace = true }
 wasmparser         = { workspace = true }
+wasmtime           = { workspace = true, optional = true }
 wat                = { workspace = true, optional = true }
 
 [dev-dependencies]
-biome_plugin_host = { path = ".", features = ["testing"] }
+biome_plugin_host = { path = ".", features = ["engine", "testing"] }
 
 [lints]
 workspace = true
