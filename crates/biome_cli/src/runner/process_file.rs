@@ -463,205 +463,111 @@ impl<'ctx, 'app> WorkspaceFile<'ctx, 'app> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChangedFile, FileStatus, ProcessFile, WorkspaceFile};
-    use crate::runner::crawler::CrawlerContext;
-    use crate::runner::execution::{AnalyzerSelectors, Execution};
-    use crate::runner::process_file::Message;
-    use biome_console::MarkupBuf;
-    use biome_diagnostics::{Category, Error, Severity, category};
-    use biome_fs::{
-        BiomePath, FileSystem, FileSystemExt, MemoryFileSystem, PathInterner, PathKind,
-        TraversalContext,
-    };
+    use super::{FileStatus, Message, ProcessFile, SharedSource, WorkspaceFile};
+    use crate::commands::check::test_execution;
+    use crate::runner::crawler::{CrawlerContext, CrawlerOptions};
+    use crate::runner::execution::Execution;
+    use biome_diagnostics::Severity;
+    use biome_fs::{BiomePath, MemoryFileSystem, PathInterner};
     use biome_service::Workspace;
     use biome_service::projects::ProjectKey;
     use biome_service::workspace::{
-        FeatureName, FeaturesBuilder, FeaturesSupported, FileContent, GetFileContentParams,
-        OpenFileParams, OpenProjectParams, OpenProjectResult, SupportKind, server,
+        FeaturesSupported, FileContent, GetFileContentParams, OpenFileParams, OpenProjectParams,
+        server,
     };
-    use camino::Utf8PathBuf;
-    use papaya::{HashMap, HashSet, HashSetRef, LocalGuard};
-    use std::hash::RandomState;
+    use crossbeam::channel::{Receiver, never, unbounded};
     use std::sync::Arc;
     use std::time::Duration;
 
-    #[derive(Debug)]
-    struct TestExecution {
-        write: bool,
-    }
+    const SOURCE: &str = "const value = 1;";
+    const UPDATED: &str = "const value = 2;";
 
-    impl Execution for TestExecution {
-        fn wanted_features(&self) -> FeatureName {
-            FeaturesBuilder::new().with_all().build()
-        }
-
-        fn not_requested_features(&self) -> FeatureName {
-            FeaturesBuilder::new().build()
-        }
-
-        fn can_handle(&self, _features: FeaturesSupported) -> bool {
-            true
-        }
-
-        fn is_vcs_targeted(&self) -> bool {
-            false
-        }
-
-        fn supports_kind(&self, _file_features: &FeaturesSupported) -> Option<SupportKind> {
-            None
-        }
-
-        fn get_stdin_file_path(&self) -> Option<&str> {
-            None
-        }
-
-        fn as_diagnostic_category(&self) -> &'static Category {
-            category!("check")
-        }
-
-        fn requires_write_access(&self) -> bool {
-            self.write
-        }
-
-        fn analyzer_selectors(&self) -> AnalyzerSelectors {
-            AnalyzerSelectors::default()
-        }
-
-        fn summary_phrase(&self, _files: usize, _duration: &Duration) -> MarkupBuf {
-            MarkupBuf::default()
-        }
-    }
-
-    struct TestContext<'a> {
-        fs: Arc<MemoryFileSystem>,
-        workspace: &'a dyn Workspace,
+    struct Project {
+        workspace: Box<dyn Workspace>,
         project_key: ProjectKey,
-        execution: TestExecution,
-        sync: bool,
-        messages: std::sync::Mutex<Vec<Message>>,
-        interner: PathInterner,
-        evaluated_paths: HashSet<BiomePath>,
-        file_features: HashMap<BiomePath, FeaturesSupported>,
+        path: BiomePath,
     }
 
-    impl CrawlerContext for TestContext<'_> {
-        fn synchronize_workspace(&self) -> bool {
-            self.sync
+    impl Project {
+        fn new() -> Self {
+            let fs = Arc::new(MemoryFileSystem::default());
+            let path = BiomePath::new("/project/file.js");
+            fs.insert(path.as_path().to_owned(), SOURCE);
+            let workspace = server(fs, None);
+            let project_key = workspace
+                .open_project(OpenProjectParams {
+                    path: BiomePath::new("/project"),
+                    open_uninitialized: true,
+                })
+                .unwrap()
+                .project_key;
+            Self {
+                workspace,
+                project_key,
+                path,
+            }
         }
 
-        fn increment_changed(&self, _path: &BiomePath, _changed_file: Option<ChangedFile>) {}
-
-        fn increment_unchanged(&self) {}
-
-        fn increment_matches(&self, _num_matches: usize) {}
-
-        fn increment_skipped(&self) {}
-
-        fn push_message(&self, msg: Message) {
-            self.messages.lock().unwrap().push(msg);
-        }
-
-        fn fs(&self) -> &dyn FileSystem {
-            self.fs.as_ref()
-        }
-
-        fn workspace(&self) -> &dyn Workspace {
+        fn open_file(&self) {
             self.workspace
+                .open_file(OpenFileParams {
+                    project_key: self.project_key,
+                    path: self.path.clone(),
+                    content: FileContent::from_client(SOURCE),
+                    document_file_source: None,
+                    persist_node_cache: false,
+                    inline_config: None,
+                    editor_features: None,
+                })
+                .unwrap();
         }
 
-        fn project_key(&self) -> ProjectKey {
-            self.project_key
-        }
-
-        fn execution(&self) -> &dyn Execution {
-            &self.execution
-        }
-
-        fn insert_file_features(&self, path: BiomePath, features: FeaturesSupported) {
-            self.file_features.pin().insert(path, features);
-        }
-
-        fn get_file_features(&self, path: &BiomePath) -> Option<FeaturesSupported> {
-            self.file_features.pin().get(path).cloned()
+        fn context<'a>(
+            &'a self,
+            execution: &'a dyn Execution,
+            sync: bool,
+        ) -> (CrawlerOptions<'a, 'a, (), ()>, Receiver<Message>) {
+            let (sender, receiver) = unbounded();
+            let ctx = CrawlerOptions::new(
+                self.workspace.fs(),
+                self.workspace.as_ref(),
+                self.project_key,
+                sync,
+                PathInterner::new().0,
+                sender,
+                execution,
+                u32::MAX,
+                Severity::Hint,
+            );
+            (ctx, receiver)
         }
     }
 
-    impl TraversalContext for TestContext<'_> {
-        fn interner(&self) -> &PathInterner {
-            &self.interner
-        }
-
-        fn push_diagnostic(&self, _error: Error) {}
-
-        fn can_handle_with_kind(
-            &self,
-            _path: &BiomePath,
-            _path_kind: PathKind,
-            _ancestors_checked: bool,
-        ) -> bool {
-            true
-        }
-
-        fn handle_path(&self, _path: BiomePath) {}
-
-        fn store_path(&self, path: BiomePath) {
-            self.evaluated_paths.pin().insert(path);
-        }
-
-        fn evaluated_paths(&self) -> HashSetRef<'_, BiomePath, RandomState, LocalGuard<'_>> {
-            self.evaluated_paths.pin()
-        }
+    fn diagnostic_source(messages: &Receiver<Message>) -> SharedSource {
+        let Message::Diagnostics {
+            content: Some(source),
+            ..
+        } = messages.try_recv().unwrap()
+        else {
+            panic!("expected diagnostics with source code")
+        };
+        source
     }
 
     #[test]
     fn workspace_file_borrows_existing_document() {
-        const SOURCE: &str = "const value = 1;";
-
-        let file_path = Utf8PathBuf::from("/project/file.js");
-        let fs = Arc::new(MemoryFileSystem::default());
-        fs.insert(file_path.clone(), SOURCE);
-
-        let workspace = server(fs.clone(), None);
-        let OpenProjectResult { project_key } = workspace
-            .open_project(OpenProjectParams {
-                path: BiomePath::new("/project"),
-                open_uninitialized: true,
+        let project = Project::new();
+        project.open_file();
+        let execution = test_execution(false);
+        let (ctx, _) = project.context(&execution, false);
+        drop(WorkspaceFile::new(&ctx, project.path.clone()).unwrap());
+        let content = project
+            .workspace
+            .get_file_content(GetFileContentParams {
+                project_key: project.project_key,
+                path: project.path.clone(),
             })
             .unwrap();
-        let path = BiomePath::new(&file_path);
-        workspace
-            .open_file(OpenFileParams {
-                project_key,
-                path: path.clone(),
-                content: FileContent::from_client(SOURCE),
-                document_file_source: None,
-                persist_node_cache: false,
-                inline_config: None,
-                editor_features: None,
-            })
-            .unwrap();
-
-        let (interner, _path_receiver) = PathInterner::new();
-        let ctx = TestContext {
-            fs,
-            workspace: workspace.as_ref(),
-            project_key,
-            execution: TestExecution { write: false },
-            sync: false,
-            messages: Default::default(),
-            interner,
-            evaluated_paths: HashSet::default(),
-            file_features: HashMap::default(),
-        };
-
-        {
-            let _workspace_file = WorkspaceFile::new(&ctx, path.clone()).unwrap();
-        }
-
-        let content = workspace
-            .get_file_content(GetFileContentParams { project_key, path })
-            .unwrap();
-
         assert_eq!(content, SOURCE);
     }
 
@@ -683,101 +589,63 @@ mod tests {
     }
 
     #[test]
-    fn workspace_file_writes_without_updating_document() {
-        const SOURCE: &str = "const value = 1;";
-        const UPDATED: &str = "const value = 2;";
-
-        let file_path = Utf8PathBuf::from("/project/file.js");
-        let fs = Arc::new(MemoryFileSystem::default());
-        fs.insert(file_path.clone(), SOURCE);
-
-        let workspace = server(fs.clone(), None);
-        let OpenProjectResult { project_key } = workspace
-            .open_project(OpenProjectParams {
-                path: BiomePath::new("/project"),
-                open_uninitialized: true,
-            })
+    fn dry_run_shares_input_with_the_diff() {
+        let project = Project::new();
+        let execution = test_execution(false);
+        let (ctx, messages) = project.context(&execution, false);
+        let mut file = WorkspaceFile::new(&ctx, project.path.clone()).unwrap();
+        let status = file
+            .finish_processing(&ctx, result_with_diagnostic(UPDATED.into()))
             .unwrap();
-        let path = BiomePath::new(&file_path);
-
-        let (interner, _path_receiver) = PathInterner::new();
-        let mut ctx = TestContext {
-            fs: fs.clone(),
-            workspace: workspace.as_ref(),
-            project_key,
-            execution: TestExecution { write: true },
-            sync: false,
-            messages: Default::default(),
-            interner,
-            evaluated_paths: HashSet::default(),
-            file_features: HashMap::default(),
+        let FileStatus::Message(Message::Diff { old, new, .. }) = status else {
+            panic!()
         };
+        assert_eq!(old.text, SOURCE);
+        assert_eq!(new, UPDATED);
+        assert!(Arc::ptr_eq(&old, &diagnostic_source(&messages)));
 
-        ctx.execution.write = false;
-        {
-            let mut file = WorkspaceFile::new(&ctx, path.clone()).unwrap();
-            let status = file
-                .finish_processing(&ctx, result_with_diagnostic(UPDATED.into()))
-                .unwrap();
-            let FileStatus::Message(Message::Diff { old, new, .. }) = status else {
-                panic!()
-            };
-            let Message::Diagnostics {
-                content: Some(source),
-                ..
-            } = ctx.messages.lock().unwrap().pop().unwrap()
-            else {
-                panic!()
-            };
-            assert_eq!(old.text, SOURCE);
-            assert_eq!(new, UPDATED);
-            assert!(Arc::ptr_eq(&old, &source));
-        }
-        ctx.execution.write = true;
-        ctx.sync = true;
-        {
-            let mut temporary = WorkspaceFile::new(&ctx, path.clone()).unwrap();
-            let status = temporary
-                .finish_processing(&ctx, result_with_diagnostic(UPDATED.into()))
-                .unwrap();
-            assert!(matches!(status, FileStatus::Changed(None)));
-            ctx.messages.lock().unwrap().clear();
-        }
+        drop(file);
+        let params = super::FileExistsParams {
+            file_path: project.path.clone(),
+        };
+        assert!(!ctx.workspace().file_exists(params).unwrap());
+    }
 
-        workspace
-            .open_file(OpenFileParams {
-                project_key,
-                path: path.clone(),
-                content: FileContent::from_client(SOURCE),
-                document_file_source: None,
-                persist_node_cache: false,
-                inline_config: None,
-                editor_features: None,
-            })
+    #[test]
+    fn temporary_documents_are_not_synchronized() {
+        let project = Project::new();
+        let execution = test_execution(true);
+        let (ctx, messages) = project.context(&execution, true);
+        let mut file = WorkspaceFile::new(&ctx, project.path.clone()).unwrap();
+        let status = file
+            .finish_processing(&ctx, result_with_diagnostic(UPDATED.into()))
             .unwrap();
+        assert!(matches!(status, FileStatus::Changed(None)));
+        assert_eq!(diagnostic_source(&messages).text, UPDATED);
+    }
 
+    #[test]
+    fn workspace_file_writes_without_updating_document() {
+        let project = Project::new();
+        project.open_file();
+        let execution = test_execution(true);
         for sync in [false, true] {
-            ctx.sync = sync;
-            let mut workspace_file = WorkspaceFile::new(&ctx, path.clone()).unwrap();
+            let (ctx, messages) = project.context(&execution, sync);
+            let mut workspace_file = WorkspaceFile::new(&ctx, project.path.clone()).unwrap();
             assert_eq!(workspace_file.input().unwrap(), SOURCE);
-
             let output = UPDATED.to_string();
             let ptr = output.as_ptr();
             let status = workspace_file
                 .finish_processing(&ctx, result_with_diagnostic(output))
                 .unwrap();
-            let Message::Diagnostics { content, .. } = ctx.messages.lock().unwrap().pop().unwrap()
-            else {
-                panic!()
-            };
-            let content = content.unwrap();
+            let content = diagnostic_source(&messages);
             assert_eq!(content.text.as_str(), UPDATED);
             assert_eq!(content.text.as_ptr(), ptr);
             if sync {
                 let FileStatus::Changed(Some(changed)) = status else {
                     panic!()
                 };
-                assert_eq!(changed.path, path);
+                assert_eq!(changed.path, project.path);
                 assert!(Arc::ptr_eq(&changed.content, &content));
                 assert_eq!(changed.version, 1);
             } else {
@@ -786,91 +654,72 @@ mod tests {
             assert_eq!(workspace_file.input().unwrap(), SOURCE);
         }
 
-        let mut workspace_file = WorkspaceFile {
-            guard: super::FileGuard::borrowed(ctx.workspace(), project_key, path.clone()).unwrap(),
-            file: fs.open(&file_path).unwrap(),
-            synchronize_workspace: true,
-            path,
-        };
-        let attempted = "const value = 3;";
-        let result =
-            workspace_file.finish_processing(&ctx, result_with_diagnostic(attempted.into()));
-        assert!(matches!(result, Err(Message::Error { .. })));
-        let Message::Diagnostics { content, .. } = ctx.messages.lock().unwrap().pop().unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(content.unwrap().text.as_str(), attempted);
-        drop(workspace_file);
-
-        let mut disk_content = String::new();
-        fs.open(&file_path)
-            .unwrap()
-            .read_to_string(&mut disk_content)
+        let disk_content = project
+            .workspace
+            .fs()
+            .read_file_from_path(project.path.as_path())
             .unwrap();
         assert_eq!(disk_content, UPDATED);
+    }
+
+    #[test]
+    fn failed_write_reports_the_attempted_output() {
+        let project = Project::new();
+        project.open_file();
+        let execution = test_execution(true);
+        let (ctx, messages) = project.context(&execution, true);
+        let read_only = test_execution(false);
+        let (reader, _) = project.context(&read_only, true);
+        let mut file = WorkspaceFile::new(&reader, project.path.clone()).unwrap();
+        let result = file.finish_processing(&ctx, result_with_diagnostic(UPDATED.into()));
+        assert!(matches!(result, Err(Message::Error { .. })));
+        assert_eq!(diagnostic_source(&messages).text, UPDATED);
+        let mut disk_content = String::new();
+        file.file.read_to_string(&mut disk_content).unwrap();
+        assert_eq!(disk_content, SOURCE);
     }
 
     #[test]
     fn collected_diagnostics_share_the_source_buffer() {
         use crate::runner::collector::Collector;
         use crate::runner::impls::collectors::default::DefaultCollector;
-        use crossbeam::channel::{never, unbounded};
 
-        let content = super::shared_source(String::from("debugger; debugger;"));
-        let (sender, receiver) = unbounded();
-        sender
-            .send(Message::Diagnostics {
-                file_path: "file.js".into(),
-                content: Some(Arc::clone(&content)),
-                diagnostics: vec![
-                    Error::from(super::UnhandledDiagnostic),
-                    Error::from(super::UnhandledDiagnostic),
-                ],
-                errors: 2,
-                warnings: 0,
-                infos: 0,
-                skipped_diagnostics: 0,
-            })
+        let project = Project::new();
+        let execution = test_execution(true);
+        let (ctx, messages) = project.context(&execution, false);
+        let output = UPDATED.to_owned();
+        let ptr = output.as_ptr();
+        let mut result = result_with_diagnostic(output);
+        result
+            .diagnostics
+            .push(biome_diagnostics::serde::Diagnostic::new(
+                super::UnhandledDiagnostic,
+            ));
+        result.errors = 2;
+        WorkspaceFile::new(&ctx, project.path.clone())
+            .unwrap()
+            .finish_processing(&ctx, result)
             .unwrap();
-        drop(sender);
+        drop(ctx);
 
         let collector = DefaultCollector::new(None).with_verbose(true);
-        collector.run(receiver, never(), &TestExecution { write: true });
+        collector.run(messages, never(), &execution);
         let diagnostics = collector.result(Duration::ZERO).diagnostics;
         assert_eq!(diagnostics.len(), 2);
         for diagnostic in diagnostics {
             assert_eq!(
                 diagnostic.location().source_code.unwrap().text.as_ptr(),
-                content.text.as_ptr()
+                ptr
             );
         }
     }
 
     #[test]
     fn process_file_uses_cached_file_features() {
-        let file_path = Utf8PathBuf::from("/project/missing.js");
-        let fs = Arc::new(MemoryFileSystem::default());
-        let workspace = server(fs.clone(), None);
-        let OpenProjectResult { project_key } = workspace
-            .open_project(OpenProjectParams {
-                path: BiomePath::new("/project"),
-                open_uninitialized: true,
-            })
-            .unwrap();
-        let path = BiomePath::new(&file_path);
-        let (interner, _path_receiver) = PathInterner::new();
-        let ctx = TestContext {
-            fs,
-            workspace: workspace.as_ref(),
-            project_key,
-            execution: TestExecution { write: false },
-            sync: false,
-            messages: Default::default(),
-            interner,
-            evaluated_paths: HashSet::default(),
-            file_features: HashMap::default(),
-        };
+        let project = Project::new();
+        let execution = test_execution(false);
+        let (ctx, _) = project.context(&execution, false);
+        let path = BiomePath::new("/project/missing.js");
         let mut file_features = FeaturesSupported::default();
         file_features.set_ignored_for_all_features();
         ctx.insert_file_features(path.clone(), file_features);
