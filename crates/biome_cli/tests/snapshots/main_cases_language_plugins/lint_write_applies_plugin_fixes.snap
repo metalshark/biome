@@ -1,0 +1,45 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome lint --write '<TEMP_DIR>/lint_write_applies_plugin_fixes/a.clifix'
+```
+
+## `biome.json`
+
+```json
+{ "plugins": ["./plugin.wasm"] }
+```
+
+## `a.clifix`
+
+```clifix
+fixed
+
+```
+
+# Emitted Messages
+
+```block
+a.clifix:1:1 lint/clifix/style/noThing ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  ! A thing.
+  
+  > 1 │ fixed
+      │ ^^^
+    2 │ 
+  
+  i Plugin: test-plugin 1.2.3
+  
+  i Learn more: https://example.com/rules/no-thing
+  
+
+```
+
+```block
+Checked 1 file in <TIME>. Fixed 1 file.
+Found 1 warning.
+```

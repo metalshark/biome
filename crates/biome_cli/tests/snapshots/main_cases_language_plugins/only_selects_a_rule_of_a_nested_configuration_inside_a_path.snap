@@ -1,0 +1,58 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome lint --only=cliinside/style/noThing '<TEMP_DIR>/only_selects_a_rule_of_a_nested_configuration_inside_a_path/.'
+```
+
+## `biome.json`
+
+```json
+{}
+```
+
+## `pkg/biome.json`
+
+```json
+{ "root": false, "plugins": ["./plugin.wasm"] }
+```
+
+## `b.json`
+
+```json
+{}
+
+```
+
+## `pkg/a.cliinside`
+
+```cliinside
+abc
+
+```
+
+# Emitted Messages
+
+```block
+pkg/a.cliinside:1:1 lint/cliinside/style/noThing ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  ! A thing.
+  
+  > 1 │ abc
+      │ ^^^
+    2 │ 
+  
+  i Plugin: test-plugin 1.2.3
+  
+  i Learn more: https://example.com/rules/no-thing
+  
+
+```
+
+```block
+Checked 4 files in <TIME>. No fixes applied.
+Found 1 warning.
+```

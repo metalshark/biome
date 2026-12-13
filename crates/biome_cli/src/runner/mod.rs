@@ -538,6 +538,18 @@ pub(crate) trait CommandRunner {
             )?;
         }
 
+        // The workspace reports such a selector for each file it processes.
+        // When it runs in this process, its plugin languages are the ones in
+        // the registry, and one error is enough.
+        #[cfg(feature = "language_plugin")]
+        if !cli_options.use_server {
+            let selectors = execution.analyzer_selectors();
+            biome_service::file_handlers::check_selectors(
+                selectors.only.iter().chain(&selectors.skip),
+                |key| biome_languages::PluginLanguageId::from_key(key).is_some(),
+            )?;
+        }
+
         Ok(ConfiguredWorkspace {
             execution,
             paths,

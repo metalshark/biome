@@ -1,0 +1,72 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome lint '<TEMP_DIR>/lint_prints_every_kind_of_plugin_advice/a.cliadvice'
+```
+
+## `biome.json`
+
+```json
+{ "plugins": ["./plugin.wasm"] }
+```
+
+## `a.cliadvice`
+
+```cliadvice
+let thing = 1;
+let one other = 2;
+
+```
+
+# Emitted Messages
+
+```block
+a.cliadvice:1:5 lint/cliadvice/style/noThing ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  ! A thing.
+  
+  > 1 │ let thing = 1;
+      │     ^^^^^
+    2 │ let one other = 2;
+    3 │ 
+  
+  i Plugin: test-plugin 1.2.3
+  
+  ! Things are bad.
+  
+  - one
+  - two
+  
+    1 │ let thing = 1;
+  > 2 │ let one other = 2;
+      │         ^^^^^
+    3 │ 
+  
+  $ cli --fix
+  
+    1   │ - let·thing·=·1;
+    2   │ - let·one·other·=·2;
+      1 │ + let·stuff·=·1;
+      2 │ + let·one·items·=·2;
+    3 3 │   
+  
+  The other thing:
+  
+    i It is here.
+    
+      1 │ let thing = 1;
+    > 2 │ let one other = 2;
+        │         ^^^^^
+      3 │ 
+    
+
+```
+
+```block
+Checked 1 file in <TIME>. No fixes applied.
+Found 1 warning.
+```

@@ -1,0 +1,45 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome lint '<TEMP_DIR>/lint_reports_plugin_rule_diagnostics/a.clilint'
+```
+
+## `biome.json`
+
+```json
+{ "plugins": ["./plugin.wasm"] }
+```
+
+## `a.clilint`
+
+```clilint
+abc
+
+```
+
+# Emitted Messages
+
+```block
+a.clilint:1:1 lint/clilint/style/noThing ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  ! A thing.
+  
+  > 1 │ abc
+      │ ^^^
+    2 │ 
+  
+  i Plugin: test-plugin 1.2.3
+  
+  i Learn more: https://example.com/rules/no-thing
+  
+
+```
+
+```block
+Checked 1 file in <TIME>. No fixes applied.
+Found 1 warning.
+```

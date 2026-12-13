@@ -1,0 +1,58 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome lint --only=clinested/style/noThing '<TEMP_DIR>/only_selects_a_rule_of_a_nested_configuration/pkg/a.clinested' '<TEMP_DIR>/only_selects_a_rule_of_a_nested_configuration/b.json'
+```
+
+## `biome.json`
+
+```json
+{}
+```
+
+## `pkg/biome.json`
+
+```json
+{ "root": false, "plugins": ["./plugin.wasm"] }
+```
+
+## `b.json`
+
+```json
+{}
+
+```
+
+## `pkg/a.clinested`
+
+```clinested
+abc
+
+```
+
+# Emitted Messages
+
+```block
+pkg/a.clinested:1:1 lint/clinested/style/noThing ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  ! A thing.
+  
+  > 1 │ abc
+      │ ^^^
+    2 │ 
+  
+  i Plugin: test-plugin 1.2.3
+  
+  i Learn more: https://example.com/rules/no-thing
+  
+
+```
+
+```block
+Checked 2 files in <TIME>. No fixes applied.
+Found 1 warning.
+```

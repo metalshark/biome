@@ -1,0 +1,40 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome lint --only=lnit/suspicious/noDebugger '<TEMP_DIR>/unknown_language_selector_is_one_error/a.cliselect' '<TEMP_DIR>/unknown_language_selector_is_one_error/b.cliselect'
+```
+
+## `biome.json`
+
+```json
+{ "plugins": ["./plugin.wasm"] }
+```
+
+## `a.cliselect`
+
+```cliselect
+abc
+
+```
+
+## `b.cliselect`
+
+```cliselect
+abc
+
+```
+
+# Termination Message
+
+```block
+plugin ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × No language plugin provides the language of the rule selector lnit/suspicious/noDebugger.
+  
+
+
+```

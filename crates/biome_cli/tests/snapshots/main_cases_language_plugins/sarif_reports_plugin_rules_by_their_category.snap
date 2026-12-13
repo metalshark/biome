@@ -1,0 +1,74 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome lint --reporter=sarif '<TEMP_DIR>/sarif_reports_plugin_rules_by_their_category/a.clisarif'
+```
+
+## `biome.json`
+
+```json
+{ "plugins": ["./plugin.wasm"] }
+```
+
+## `a.clisarif`
+
+```clisarif
+abc
+
+```
+
+# Emitted Messages
+
+```block
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "Biome",
+          "informationUri": "https://biomejs.dev",
+          "rules": [
+            {
+              "id": "lint/clisarif/suspicious/noDebugger",
+              "shortDescription": {
+                "text": ""
+              },
+              "helpUri": "https://example.com/rules/no-debugger"
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "lint/clisarif/suspicious/noDebugger",
+          "level": "warning",
+          "message": {
+            "text": "A debugger."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "<TEMP_DIR>/sarif_reports_plugin_rules_by_their_category/a.clisarif"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 4
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```

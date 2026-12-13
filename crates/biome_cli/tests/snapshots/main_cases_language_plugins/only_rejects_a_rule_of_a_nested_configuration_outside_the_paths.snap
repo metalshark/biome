@@ -1,0 +1,46 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome lint --only=clioutside/style/noThing '<TEMP_DIR>/only_rejects_a_rule_of_a_nested_configuration_outside_the_paths/b.json'
+```
+
+## `biome.json`
+
+```json
+{}
+```
+
+## `pkg/biome.json`
+
+```json
+{ "root": false, "plugins": ["./plugin.wasm"] }
+```
+
+## `b.json`
+
+```json
+{}
+
+```
+
+## `pkg/a.clioutside`
+
+```clioutside
+abc
+
+```
+
+# Termination Message
+
+```block
+plugin ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × No language plugin provides the language of the rule selector clioutside/style/noThing.
+  
+
+
+```

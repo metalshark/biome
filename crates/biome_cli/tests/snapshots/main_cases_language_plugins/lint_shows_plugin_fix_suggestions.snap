@@ -1,0 +1,49 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome lint '<TEMP_DIR>/lint_shows_plugin_fix_suggestions/a.clisuggest'
+```
+
+## `biome.json`
+
+```json
+{ "plugins": ["./plugin.wasm"] }
+```
+
+## `a.clisuggest`
+
+```clisuggest
+let thing = 1;
+
+```
+
+# Emitted Messages
+
+```block
+a.clisuggest:1:5 lint/clisuggest/style/noThing  FIXABLE  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  ! A thing.
+  
+  > 1 │ let thing = 1;
+      │     ^^^^^
+    2 │ 
+  
+  i Plugin: test-plugin 1.2.3
+  
+  i Unsafe fix: Use stuff.
+  
+    1   │ - let·thing·=·1;
+      1 │ + let·stuff·=·1;
+    2 2 │   
+  
+
+```
+
+```block
+Checked 1 file in <TIME>. No fixes applied.
+Found 1 warning.
+```
