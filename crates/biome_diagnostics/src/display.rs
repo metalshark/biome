@@ -102,7 +102,7 @@ impl<D: AsDiagnostic + ?Sized> fmt::Display for PrintDiagnostic<'_, D> {
             let mut visitor = PrintSearch(&mut fmt);
             print_advices(&mut visitor, diagnostic, self.verbose)
         } else {
-            let mut visitor = PrintAdvices(&mut fmt);
+            let mut visitor = PrintAdvices(&mut fmt, self.diag.as_dyn());
             print_advices(&mut visitor, diagnostic, self.verbose)
         }
     }
@@ -469,7 +469,7 @@ impl Visit for PrintSearch<'_, '_> {
 }
 
 /// Implementation of [Visitor] that prints the advices for a diagnostic.
-struct PrintAdvices<'a, 'b>(&'a mut fmt::Formatter<'b>);
+struct PrintAdvices<'a, 'b>(&'a mut fmt::Formatter<'b>, &'a dyn Diagnostic);
 
 impl PrintAdvices<'_, '_> {
     fn print_log(
@@ -523,6 +523,13 @@ impl Visit for PrintAdvices<'_, '_> {
     }
 
     fn record_frame(&mut self, location: Location<'_>) -> io::Result<()> {
+        let mut location = location;
+        if location.source_code.is_none() {
+            let parent = self.1.location();
+            if location.resource.is_none() || location.resource == parent.resource {
+                location.source_code = parent.source_code;
+            }
+        }
         frame::print_frame(self.0, location)
     }
 
@@ -560,7 +567,7 @@ impl Visit for PrintAdvices<'_, '_> {
 
         let mut slot = None;
         let mut fmt = IndentWriter::wrap(self.0, &mut slot, true, "  ");
-        let mut visitor = PrintAdvices(&mut fmt);
+        let mut visitor = PrintAdvices(&mut fmt, self.1);
         advice.record(&mut visitor)
     }
 
@@ -962,11 +969,11 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct GroupAdvice;
+    struct GroupAdvice<A>(A);
 
-    impl Advices for GroupAdvice {
+    impl<A: Advices> Advices for GroupAdvice<A> {
         fn record(&self, visitor: &mut dyn Visit) -> io::Result<()> {
-            visitor.record_group(&"Group Title", &LogAdvices)
+            visitor.record_group(&"Group Title", &self.0)
         }
     }
 
@@ -1165,7 +1172,7 @@ mod tests {
     #[test]
     fn test_group_advice() {
         let diag = TestDiagnostic {
-            advice: Some(GroupAdvice),
+            advice: Some(GroupAdvice(LogAdvices)),
             ..TestDiagnostic::empty()
         };
 
@@ -1197,6 +1204,36 @@ mod tests {
             diag, expected,
             "\nactual:\n{diag:#?}\nexpected:\n{expected:#?}"
         );
+    }
+
+    #[test]
+    fn grouped_frames_use_the_diagnostic_source_for_the_same_file() {
+        use crate::CodeFrameAdvice;
+
+        for (path, source, expected) in [
+            (None, None, Some("let thing = 1;")),
+            (Some("a.js"), None, Some("let thing = 1;")),
+            (Some("b.js"), None, None),
+            (Some("a.js"), Some("let other = 2;"), Some("let other = 2;")),
+        ] {
+            let frame = CodeFrameAdvice {
+                path,
+                span: 4u32..9,
+                source_code: source,
+            };
+            let diag = TestDiagnostic {
+                path: Some("a.js".into()),
+                source_code: Some("let thing = 1;".into()),
+                advice: Some(GroupAdvice(GroupAdvice(frame))),
+                ..TestDiagnostic::empty()
+            };
+            let printed = markup!({ PrintDiagnostic::simple(&diag) }).to_owned();
+            let printed = super::markup_to_string(&printed).unwrap();
+            let frame = printed
+                .lines()
+                .find_map(|line| line.split_once("1 │ ").map(|(_, text)| text));
+            assert_eq!(frame, expected, "{printed}");
+        }
     }
 
     #[test]
