@@ -550,7 +550,7 @@ fn schema_type<'a>(
             // map them to the `any` type
             (
                 AnyTsType::from(make::ts_any_type(make::token(T![any]))),
-                true,
+                false,
                 None,
             )
         } else {
@@ -819,11 +819,19 @@ pub fn methods() -> [WorkspaceMethod; 31] {
 
 #[cfg(test)]
 mod tests {
-    use super::escape_jsdoc_comment_text;
+    use super::{ModuleQueue, Value, escape_jsdoc_comment_text, schema_type};
 
     #[test]
     fn escapes_comment_closing_sequences() {
         assert_eq!(escape_jsdoc_comment_text("**/*.ts"), "**\\/*.ts");
         assert_eq!(escape_jsdoc_comment_text("ends with */"), "ends with *\\/");
+    }
+
+    #[test]
+    fn unrestricted_schema_does_not_make_a_value_optional() {
+        let root = schemars::json_schema!({});
+        let (ty, optional, _) = schema_type(&mut ModuleQueue::default(), &root, &Value::Bool(true));
+        assert_eq!(ty.to_string(), "any");
+        assert!(!optional);
     }
 }
