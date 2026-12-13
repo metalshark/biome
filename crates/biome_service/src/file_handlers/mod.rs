@@ -71,7 +71,7 @@ use biome_css_analyze::METADATA as css_metadata;
 #[cfg(feature = "lang_css")]
 use biome_css_syntax::CssLanguage;
 use biome_db::Source;
-use biome_diagnostics::{Applicability, Diagnostic, DiagnosticExt, Error, Severity, category};
+use biome_diagnostics::{Applicability, Category, Diagnostic, DiagnosticExt, Error, Severity};
 #[cfg(feature = "html_embeds")]
 use biome_embeds::EmbeddedData;
 use biome_formatter::rowan::Printed;
@@ -849,67 +849,87 @@ impl<'a> ProcessLint<'a> {
         signal: &dyn AnalyzerSignal<L>,
     ) -> ControlFlow {
         if let Some(mut diagnostic) = signal.diagnostic() {
-            let is_internal = diagnostic.tags().is_internal();
-            if self.ignores_suppression_comment
-                && diagnostic.category() == Some(category!("suppressions/unused"))
-            {
-                return ControlFlow::<Never>::Continue(());
-            }
-
-            // Resolve the final severity for this diagnostic:
-            // 1. Lint rules may have configured severity overrides.
-            // 2. Assist diagnostics are promoted to Error when enforce_assist is set.
+            // Lint rules may have configured severity overrides.
             let category = diagnostic.category();
-            let mut severity = category
+            let severity = category
                 .filter(|cat| cat.name().starts_with("lint/"))
                 .and_then(|cat| {
                     self.rules.as_ref().and_then(|rules| {
                         rules.get_severity_from_category(cat, diagnostic.severity())
                     })
                 })
-                .or_else(|| Some(diagnostic.severity()))
-                .unwrap_or(Severity::Warning);
+                .unwrap_or_else(|| diagnostic.severity());
 
-            if self.enforce_assist && category.is_some_and(|cat| cat.name().starts_with("assist/"))
-            {
-                severity = Severity::Error;
-            }
-
-            if severity < self.diagnostic_level {
-                return ControlFlow::<Never>::Continue(());
-            }
-
-            match severity {
-                Severity::Error | Severity::Fatal => {
-                    self.errors += 1;
-                }
-                Severity::Information => {
-                    self.infos += 1;
-                }
-                Severity::Warning => self.warnings += 1,
-                Severity::Hint => {}
-            }
-
-            if is_internal || self.diagnostics.len() < self.max_diagnostics {
-                if self.pull_code_actions {
-                    for action in signal.actions(ActionFilter::rule_fix()) {
-                        diagnostic = diagnostic.add_code_suggestion(action.into());
+            let is_internal = diagnostic.tags().is_internal();
+            let pull_code_actions = self.pull_code_actions;
+            let diagnostic_offset = self.diagnostic_offset;
+            self.process_diagnostic(
+                category.map(Category::name),
+                severity,
+                is_internal,
+                |severity| {
+                    if pull_code_actions {
+                        for action in signal.actions(ActionFilter::rule_fix()) {
+                            diagnostic = diagnostic.add_code_suggestion(action.into());
+                        }
                     }
-                }
-                if let Some(offset) = &self.diagnostic_offset {
-                    diagnostic.add_diagnostic_offset(*offset);
-                }
-
-                let error = diagnostic.with_severity(severity);
-
-                self.diagnostics
-                    .push(biome_diagnostics::serde::Diagnostic::new(error));
-            } else {
-                self.skipped_diagnostics += 1;
-            }
+                    if let Some(offset) = diagnostic_offset {
+                        diagnostic.add_diagnostic_offset(offset);
+                    }
+                    biome_diagnostics::serde::Diagnostic::new(diagnostic.with_severity(severity))
+                },
+            );
         }
 
         ControlFlow::<Never>::Continue(())
+    }
+
+    /// Counts a diagnostic of `severity` from the rule or action named by
+    /// `category`, and keeps the diagnostic that `build` creates with the
+    /// final severity.
+    ///
+    /// Assist diagnostics are raised to errors when assist is enforced. A
+    /// diagnostic below the diagnostic level is neither counted nor kept. One
+    /// past the diagnostic limit is counted but not kept, unless it is
+    /// internal.
+    pub(crate) fn process_diagnostic(
+        &mut self,
+        category: Option<&str>,
+        severity: Severity,
+        is_internal: bool,
+        build: impl FnOnce(Severity) -> biome_diagnostics::serde::Diagnostic,
+    ) {
+        if self.ignores_suppression_comment && category == Some("suppressions/unused") {
+            return;
+        }
+        let severity =
+            if self.enforce_assist && category.is_some_and(|name| name.starts_with("assist/")) {
+                Severity::Error
+            } else {
+                severity
+            };
+        if severity < self.diagnostic_level {
+            return;
+        }
+
+        match severity {
+            Severity::Error | Severity::Fatal => self.errors += 1,
+            Severity::Information => self.infos += 1,
+            Severity::Warning => self.warnings += 1,
+            Severity::Hint => {}
+        }
+
+        if is_internal || self.diagnostics.len() < self.max_diagnostics {
+            self.diagnostics.push(build(severity));
+        } else {
+            self.skip(1);
+        }
+    }
+
+    /// Counts `count` diagnostics that were left out before reaching this
+    /// type as skipped.
+    pub(crate) fn skip(&mut self, count: u32) {
+        self.skipped_diagnostics = self.skipped_diagnostics.saturating_add(count);
     }
 
     pub(crate) fn into_result(

@@ -1,24 +1,25 @@
-use biome_analyze::RuleCategories;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use biome_analyze::{RuleCategories, RuleCategoriesBuilder};
 use std::str::FromStr;
 
+use biome_configuration::analyzer::AnalyzerSelector;
 use biome_configuration::{
     Configuration, OverrideFormatterConfiguration, OverrideGlobs, OverridePattern, Overrides,
 };
 use biome_diagnostics::{Diagnostic, Severity};
 use biome_fs::{BiomePath, MemoryFileSystem};
-use biome_languages::PluginLanguageId;
+use biome_languages::{DocumentFileSource, PluginLanguageId};
 use biome_plugin_host::testing::TestGuest;
 use biome_plugin_loader::{
     PluginConfiguration, PluginLanguageSwitches, PluginToolSwitch, PluginWithOptions, Plugins,
 };
 use biome_plugin_types::{
-    Analysis, Diagnostic as GuestDiagnostic, LanguageInfo, LintInfo, RuleInfo,
-    Severity as GuestSeverity, Span as GuestSpan,
+    Analysis, AnalysisCategory, Diagnostic as GuestDiagnostic, LanguageInfo, LintInfo, RuleInfo,
+    Severity as GuestSeverity, Span as GuestSpan, Tag as GuestTag,
 };
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::Workspace;
 use crate::projects::ProjectKey;
@@ -67,6 +68,16 @@ fn lint_guest(extension: &str) -> TestGuest {
             .with_link("https://example.com/rules/no-thing"),
     ]);
     let mut guest = TestGuest::with_lint(&lint_info, &analysis);
+    guest.add(
+        "matching",
+        format!(r#"{{"fileExtensions":["{extension}"],"fileNames":[]}}"#).as_bytes(),
+    );
+    guest
+}
+
+/// A lint guest for the language `key` that claims `extension`.
+fn lint_guest_claiming(key: &str, extension: &str) -> TestGuest {
+    let mut guest = lint_guest(key);
     guest.add(
         "matching",
         format!(r#"{{"fileExtensions":["{extension}"],"fileNames":[]}}"#).as_bytes(),
@@ -144,34 +155,6 @@ fn entry() -> PluginWithOptions {
 }
 
 impl Project {
-    fn diagnostics(&self, path: &str) -> Vec<biome_diagnostics::serde::Diagnostic> {
-        self.pull(path, None, Severity::Hint, false).diagnostics
-    }
-
-    fn pull(
-        &self,
-        path: &str,
-        max_diagnostics: Option<u32>,
-        diagnostic_level: Severity,
-        enforce_assist: bool,
-    ) -> PullDiagnosticsResult {
-        self.workspace
-            .pull_diagnostics(PullDiagnosticsParams {
-                project_key: self.project_key,
-                path: BiomePath::new(path),
-                categories: RuleCategories::default(),
-                only: Vec::new(),
-                skip: Vec::new(),
-                enabled_rules: Vec::new(),
-                include_code_fix: false,
-                inline_config: None,
-                max_diagnostics,
-                diagnostic_level,
-                enforce_assist,
-            })
-            .unwrap()
-    }
-
     fn open(&self, path: &str) {
         self.workspace
             .open_file(OpenFileParams {
@@ -216,9 +199,7 @@ impl Project {
                 project_key: self.project_key,
                 path: BiomePath::new(path),
                 content,
-                categories: biome_analyze::RuleCategoriesBuilder::default()
-                    .with_syntax()
-                    .build(),
+                categories: RuleCategoriesBuilder::default().with_syntax().build(),
                 only: vec![],
                 skip: vec![],
                 enabled_rules: vec![],
@@ -254,6 +235,34 @@ impl Project {
             .unwrap()
             .features_supported
     }
+
+    fn diagnostics(&self, path: &str) -> Vec<biome_diagnostics::serde::Diagnostic> {
+        self.pull(path, None, Severity::Hint, false).diagnostics
+    }
+
+    fn pull(
+        &self,
+        path: &str,
+        max_diagnostics: Option<u32>,
+        diagnostic_level: Severity,
+        enforce_assist: bool,
+    ) -> PullDiagnosticsResult {
+        self.workspace
+            .pull_diagnostics(PullDiagnosticsParams {
+                project_key: self.project_key,
+                path: BiomePath::new(path),
+                categories: RuleCategories::default(),
+                only: Vec::new(),
+                skip: Vec::new(),
+                enabled_rules: Vec::new(),
+                include_code_fix: false,
+                inline_config: None,
+                max_diagnostics,
+                diagnostic_level,
+                enforce_assist,
+            })
+            .unwrap()
+    }
 }
 
 #[test]
@@ -266,6 +275,22 @@ fn formats_a_file_of_a_plain_dprint_plugin() {
     .unwrap();
     project.open("/project/a.svcplain");
     assert_eq!(project.format("/project/a.svcplain").unwrap(), "abc\n");
+    let features = project
+        .workspace
+        .file_features(SupportsFeatureParams {
+            project_key: project.project_key,
+            path: BiomePath::new("/project/a.svcplain"),
+            features: FeaturesBuilder::new().with_linter().with_assist().build(),
+            inline_config: None,
+            skip_ignore_check: false,
+            not_requested_features: FeaturesBuilder::new().build(),
+            ignore_kind: IgnoreKind::Ancestors,
+        })
+        .unwrap()
+        .features_supported;
+    assert!(!features.supports_lint());
+    assert!(!features.supports_assist());
+    assert!(project.diagnostics("/project/a.svcplain").is_empty());
 }
 
 #[test]
@@ -307,6 +332,50 @@ fn reports_a_format_failure_as_a_plugin_error() {
         Some("plugin")
     );
     assert!(error.to_string().contains("bad input"), "{error}");
+}
+
+#[test]
+fn lints_with_the_extension() {
+    let project = project(
+        &lint_guest("svclint"),
+        &[("/project/a.svclint", "abc\n")],
+        entry(),
+    )
+    .unwrap();
+    project.open("/project/a.svclint");
+    let diagnostics = project.diagnostics("/project/a.svclint");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    let diagnostic = &diagnostics[0];
+    // The category names the rule with its language, and links its page.
+    assert_eq!(
+        diagnostic.category().map(|category| category.name()),
+        Some("lint/svclint/style/noThing")
+    );
+    assert_eq!(
+        diagnostic.category().and_then(|category| category.link()),
+        Some("https://example.com/rules/no-thing")
+    );
+    assert_eq!(diagnostic.severity(), Severity::Warning);
+    let printed = format!("{diagnostic:?}");
+    assert!(printed.contains("A thing."), "{printed}");
+    assert!(printed.contains("svclint/style/noThing"), "{printed}");
+}
+
+#[test]
+fn linter_switch_turns_plugin_rules_off() {
+    let project = project(
+        &lint_guest("svcoff"),
+        &[("/project/a.svcoff", "abc\n")],
+        PluginWithOptions {
+            linter: Some(PluginToolSwitch {
+                enabled: Some(false),
+            }),
+            ..entry()
+        },
+    )
+    .unwrap();
+    project.open("/project/a.svcoff");
+    assert!(project.diagnostics("/project/a.svcoff").is_empty());
 }
 
 #[test]
@@ -353,6 +422,29 @@ fn syntax_tree_comes_from_the_plugin() {
         })
         .unwrap();
     assert_eq!(tree.cst, "Root@0..1");
+}
+
+#[test]
+fn a_shared_extension_uses_the_language_these_settings_load() {
+    // Both projects live in one process, so the registry holds both
+    // languages, and detection picks the first one for `.svcshared`.
+    let first = project(
+        &keyed_guest("svcshared-a", "svcshared"),
+        &[("/project/a.svcshared", "abc\n")],
+        entry(),
+    )
+    .unwrap();
+    first.open("/project/a.svcshared");
+    let second = project(
+        &lint_guest_claiming("svcshared-b", "svcshared"),
+        &[("/project/a.svcshared", "abc\n")],
+        entry(),
+    )
+    .unwrap();
+    second.open("/project/a.svcshared");
+    // Only the second project's plugin has lint rules.
+    assert!(first.diagnostics("/project/a.svcshared").is_empty());
+    assert_eq!(second.diagnostics("/project/a.svcshared").len(), 1);
 }
 
 #[test]
@@ -471,6 +563,65 @@ fn guest_with_query_language(key: &str, query: &str) -> TestGuest {
     guest
 }
 
+#[test]
+fn further_languages_are_registered_with_their_own_names() {
+    let project = project(
+        &guest_with_query_language("svcmain", "svcmainq"),
+        &[
+            ("/project/a.svcmain", "abc\n"),
+            ("/project/b.svcmainq", "abc\n"),
+        ],
+        entry(),
+    )
+    .unwrap();
+    for (path, key, name) in [
+        ("/project/a.svcmain", "svcmain", "Sample"),
+        ("/project/b.svcmainq", "svcmain-query", "Sample Query"),
+    ] {
+        let DocumentFileSource::Plugin(id) =
+            DocumentFileSource::from_path(Utf8Path::new(path), false)
+        else {
+            panic!("{path} isn't in a plugin language");
+        };
+        assert_eq!(PluginLanguageId::from_key(key), Some(id), "{path}");
+        assert_eq!(&*id.entry().unwrap().display_name, name);
+        project.open(path);
+        assert_eq!(project.diagnostics(path).len(), 1, "{path}");
+    }
+}
+
+/// A switch of a language takes precedence over the switch of the entry.
+#[test]
+fn a_language_switch_overrides_the_entry_switch() {
+    let project = project(
+        &guest_with_query_language("svcsw", "svcswq"),
+        &[
+            ("/project/a.svcsw", "abc\n"),
+            ("/project/b.svcswq", "abc\n"),
+        ],
+        PluginWithOptions {
+            linter: Some(PluginToolSwitch {
+                enabled: Some(false),
+            }),
+            languages: Some(BTreeMap::from([(
+                "svcsw-query".to_string(),
+                PluginLanguageSwitches {
+                    linter: Some(PluginToolSwitch {
+                        enabled: Some(true),
+                    }),
+                    ..Default::default()
+                },
+            )])),
+            ..entry()
+        },
+    )
+    .unwrap();
+    project.open("/project/a.svcsw");
+    project.open("/project/b.svcswq");
+    assert!(project.diagnostics("/project/a.svcsw").is_empty());
+    assert_eq!(project.diagnostics("/project/b.svcswq").len(), 1);
+}
+
 /// A language key with its extensions and file names.
 type Claims = (String, Vec<String>, Vec<String>);
 
@@ -553,6 +704,32 @@ fn two_languages_claiming_one_file_are_an_error() {
     ];
     assert!(claims(&further, &[], &["F"]).is_err());
     assert!(claims(&further, &[], &["F", "other", "F"]).is_err());
+}
+
+#[test]
+fn additive_file_name_preserves_the_language_owner() {
+    let path = "/project/special.svcshared";
+    let mut additive = keyed_guest("svcjsonadd", "svcshared");
+    additive.add(
+        "matching",
+        br#"{"fileNames":["special.svcshared"],"fileExtensions":[],"additive":true}"#,
+    );
+    additive.set_suffix(b"[add]");
+    let project = project_with_modules(
+        &[
+            (
+                "/project/main.wasm",
+                &lint_guest_claiming("svcshared-b", "svcshared"),
+            ),
+            ("/project/add.wasm", &additive),
+        ],
+        &[(path, "abc")],
+        plugins(&["./main.wasm", "./add.wasm"]),
+    )
+    .unwrap();
+    project.open(path);
+    assert_eq!(project.format(path).unwrap(), "abc\n[add]");
+    assert_eq!(project.diagnostics(path).len(), 1);
 }
 
 #[test]
@@ -996,6 +1173,35 @@ fn additive_plugins_skip_mixed_case_component_scripts() {
     assert_eq!(project.format(path).unwrap(), "const x = 1;\n");
 }
 
+/// An additive plugin with the lint extension neither lints nor reports
+/// syntax errors, whether or not another plugin claims the file.
+#[test]
+fn additive_plugins_only_format() {
+    let mut additive = lint_guest("svcaddlint");
+    additive.add(
+        "matching",
+        br#"{"fileExtensions":["svcaddl","svcaddo"],"fileNames":[],"additive":true}"#,
+    );
+    let project = project_with_modules(
+        &[
+            ("/project/main.wasm", &keyed_guest("svcaddlmain", "svcaddl")),
+            ("/project/additive.wasm", &additive),
+        ],
+        &[
+            ("/project/a.svcaddl", "abc\n"),
+            ("/project/b.svcaddo", "abc\n"),
+        ],
+        plugins(&["./main.wasm", "./additive.wasm"]),
+    )
+    .unwrap();
+    for path in ["/project/a.svcaddl", "/project/b.svcaddo"] {
+        project.open(path);
+        let diagnostics = project.diagnostics(path);
+        assert!(diagnostics.is_empty(), "{path}: {diagnostics:#?}");
+        assert!(project.formats(path), "{path}");
+    }
+}
+
 /// A file that only additive plugins match is formatted by those whose
 /// formatter is on, even when the first of them has it off.
 #[test]
@@ -1029,6 +1235,133 @@ fn an_additive_plugin_with_its_formatter_off_leaves_the_file_to_the_others() {
     .unwrap();
     project.open("/project/a.svcoff2");
     assert_eq!(project.format("/project/a.svcoff2").unwrap(), "abc[second]");
+}
+
+/// A lint guest for the language `extension` that reports `diagnostics` for
+/// every file.
+fn guest_reporting(extension: &str, diagnostics: Vec<GuestDiagnostic>) -> TestGuest {
+    let lint_info = LintInfo::new(extension, "Sample").with_rules(vec![RuleInfo::new(
+        "style",
+        "noThing",
+        GuestSeverity::Warning,
+        "1.0.0",
+        "Disallows things.",
+    )]);
+    let mut guest =
+        TestGuest::with_lint(&lint_info, &Analysis::new().with_diagnostics(diagnostics));
+    guest.add(
+        "matching",
+        format!(r#"{{"fileExtensions":["{extension}"],"fileNames":[]}}"#).as_bytes(),
+    );
+    guest
+}
+
+fn guest_diagnostic(severity: GuestSeverity, category: &str) -> GuestDiagnostic {
+    GuestDiagnostic::new(severity, vec![GuestSpan::plain("A thing.")]).with_category(category)
+}
+
+/// The diagnostic limit caps the reported diagnostics, not the counts, so a
+/// run with a limit of zero still fails on errors.
+#[test]
+fn max_diagnostics_caps_the_diagnostics_but_not_the_counts() {
+    let error = guest_diagnostic(GuestSeverity::Error, "lint/style/noThing");
+    let project = project(
+        &guest_reporting("svcmax", vec![error; 3]),
+        &[("/project/a.svcmax", "abc\n")],
+        entry(),
+    )
+    .unwrap();
+    project.open("/project/a.svcmax");
+    let result = project.pull("/project/a.svcmax", Some(0), Severity::Hint, false);
+    assert_eq!(result.errors, 3);
+    assert!(result.diagnostics.is_empty(), "{result:#?}");
+    assert_eq!(result.skipped_diagnostics, 3);
+}
+
+/// Diagnostics below the diagnostic level are left out of the counts,
+/// including the count of skipped diagnostics.
+#[test]
+fn diagnostics_below_the_level_are_not_counted() {
+    let project = project(
+        &guest_reporting(
+            "svclevel",
+            vec![
+                guest_diagnostic(GuestSeverity::Warning, "lint/style/noThing"),
+                guest_diagnostic(GuestSeverity::Information, "lint/style/noThing"),
+            ],
+        ),
+        &[("/project/a.svclevel", "abc\n")],
+        entry(),
+    )
+    .unwrap();
+    project.open("/project/a.svclevel");
+    let result = project.pull("/project/a.svclevel", None, Severity::Warning, false);
+    assert_eq!(result.diagnostics.len(), 1, "{result:#?}");
+    assert_eq!(result.warnings, 1);
+    assert_eq!(result.infos, 0);
+    assert_eq!(result.skipped_diagnostics, 0);
+}
+
+#[test]
+fn enforce_assist_raises_assist_diagnostics_to_errors() {
+    let project = project(
+        &guest_reporting(
+            "svcenforce",
+            vec![guest_diagnostic(
+                GuestSeverity::Information,
+                "assist/source/useThing",
+            )],
+        ),
+        &[("/project/a.svcenforce", "abc\n")],
+        entry(),
+    )
+    .unwrap();
+    project.open("/project/a.svcenforce");
+    let result = project.pull("/project/a.svcenforce", None, Severity::Hint, true);
+    assert_eq!(result.errors, 1, "{result:#?}");
+    assert_eq!(result.diagnostics[0].severity(), Severity::Error);
+    let result = project.pull("/project/a.svcenforce", None, Severity::Hint, false);
+    assert_eq!(result.errors, 0, "{result:#?}");
+    assert_eq!(result.infos, 1);
+}
+
+/// The host keeps at most 1000 diagnostics of a file; the rest count as
+/// skipped.
+#[test]
+fn diagnostics_the_host_drops_are_skipped() {
+    // The smallest diagnostic, so that the guest's static data fits in its
+    // first page of memory.
+    let hint = GuestDiagnostic::new(GuestSeverity::Hint, Vec::new()).with_category("lint/a/b");
+    let project = project(
+        &guest_reporting("svcdropped", vec![hint; 1005]),
+        &[("/project/a.svcdropped", "abc\n")],
+        entry(),
+    )
+    .unwrap();
+    project.open("/project/a.svcdropped");
+    let result = project.pull("/project/a.svcdropped", None, Severity::Hint, false);
+    assert_eq!(result.diagnostics.len(), 1000);
+    assert_eq!(result.skipped_diagnostics, 5);
+}
+
+/// The tags of a guest diagnostic reach Biome's diagnostic, and an internal
+/// diagnostic is reported past the diagnostic limit.
+#[test]
+fn guest_tags_are_kept() {
+    let internal = guest_diagnostic(GuestSeverity::Warning, "lint/style/noThing")
+        .with_tags(vec![GuestTag::Internal, GuestTag::UnnecessaryCode]);
+    let project = project(
+        &guest_reporting("svctags", vec![internal; 3]),
+        &[("/project/a.svctags", "abc\n")],
+        entry(),
+    )
+    .unwrap();
+    project.open("/project/a.svctags");
+    let result = project.pull("/project/a.svctags", Some(0), Severity::Hint, false);
+    assert_eq!(result.diagnostics.len(), 3, "{result:#?}");
+    let tags = result.diagnostics[0].tags();
+    assert!(tags.is_internal());
+    assert!(tags.contains(biome_diagnostics::DiagnosticTags::UNNECESSARY_CODE));
 }
 
 /// A claimed extension may start with a dot, as in the registry.
@@ -1153,6 +1486,214 @@ fn paths_are_relative_to_the_configuration_directory() {
     assert_eq!(formatted.as_code().lines().next(), Some("src/a.svcpath"));
 }
 
+/// A guest may report Biome's suppression categories, which keep their
+/// category. Unused suppressions are left out when rules are skipped, as for
+/// built-in languages.
+#[test]
+fn suppression_diagnostics_keep_their_category() {
+    let project = project(
+        &guest_reporting(
+            "svcsupp",
+            vec![
+                guest_diagnostic(GuestSeverity::Warning, "suppressions/unused"),
+                guest_diagnostic(GuestSeverity::Warning, "lint/style/noThing"),
+            ],
+        ),
+        &[("/project/a.svcsupp", "abc\n")],
+        entry(),
+    )
+    .unwrap();
+    project.open("/project/a.svcsupp");
+    let diagnostics = project.diagnostics("/project/a.svcsupp");
+    let categories: Vec<_> = diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.category().map(|category| category.name()))
+        .collect();
+    assert_eq!(
+        categories,
+        [
+            Some("suppressions/unused"),
+            Some("lint/svcsupp/style/noThing")
+        ],
+        "{diagnostics:#?}"
+    );
+    assert!(!format!("{:?}", diagnostics[0]).contains("Plugin:"));
+
+    let skipped = project
+        .workspace
+        .pull_diagnostics(PullDiagnosticsParams {
+            project_key: project.project_key,
+            path: BiomePath::new("/project/a.svcsupp"),
+            categories: RuleCategories::default(),
+            only: Vec::new(),
+            skip: vec![biome_configuration::analyzer::AnalyzerSelector::from_str("style").unwrap()],
+            enabled_rules: Vec::new(),
+            include_code_fix: false,
+            inline_config: None,
+            max_diagnostics: None,
+            diagnostic_level: Severity::Hint,
+            enforce_assist: false,
+        })
+        .unwrap();
+    assert_eq!(skipped.diagnostics.len(), 1, "{skipped:#?}");
+}
+
+/// A syntax diagnostic below error severity is a lint result, not a parse
+/// error, so it neither blocks formatting nor counts as an error.
+#[test]
+fn a_syntax_warning_is_not_a_parse_error() {
+    let project = project(
+        &guest_reporting(
+            "svcsynwarn",
+            vec![guest_diagnostic(GuestSeverity::Warning, "parse")],
+        ),
+        &[("/project/a.svcsynwarn", "abc")],
+        entry(),
+    )
+    .unwrap();
+    project.open("/project/a.svcsynwarn");
+    let result = project.pull("/project/a.svcsynwarn", None, Severity::Hint, false);
+    assert_eq!((result.errors, result.warnings), (0, 1), "{result:#?}");
+    assert_eq!(
+        result.diagnostics[0]
+            .category()
+            .map(|category| category.name()),
+        Some("parse")
+    );
+    assert_eq!(project.format("/project/a.svcsynwarn").unwrap(), "abc\n");
+}
+
+/// Styled spans become emphasis in the message and in the advices.
+#[test]
+fn styled_spans_become_markup() {
+    let spans = vec![
+        GuestSpan::plain("Use "),
+        GuestSpan::code("thing"),
+        GuestSpan::plain(" "),
+        GuestSpan::emphasis("now"),
+    ];
+    let diagnostic = GuestDiagnostic::new(GuestSeverity::Warning, spans.clone())
+        .with_category("lint/style/noThing")
+        .with_advices(vec![biome_plugin_types::Advice::Log(
+            biome_plugin_types::LogAdvice::new(biome_plugin_types::LogCategory::Info, spans),
+        )]);
+    let project = project(
+        &guest_reporting("svcmarkup", vec![diagnostic]),
+        &[("/project/a.svcmarkup", "abc\n")],
+        entry(),
+    )
+    .unwrap();
+    project.open("/project/a.svcmarkup");
+    let diagnostics = project.diagnostics("/project/a.svcmarkup");
+    let json = serde_json::to_string(&diagnostics[0]).unwrap();
+    for text in ["thing", "now"] {
+        let emphasised = format!(r#"{{"elements":["Emphasis"],"content":"{text}"}}"#);
+        assert_eq!(json.matches(&emphasised).count(), 2, "{json}");
+    }
+}
+
+/// A lint guest whose diagnostic on `abc` has a fix that replaces `a` and a
+/// suppression.
+fn guest_with_actions(extension: &str, category: &str) -> TestGuest {
+    let range = |start, end| biome_plugin_types::ByteRange::new(start, end).unwrap();
+    let action = |kind: &str| {
+        biome_plugin_types::Action::new(
+            biome_plugin_types::ActionCategory::new(kind),
+            biome_plugin_types::Applicability::Always,
+            vec![GuestSpan::plain("Use x.")],
+            vec![biome_plugin_types::TextEdit::new(range(0, 1), "x")],
+        )
+    };
+    guest_reporting(
+        extension,
+        vec![
+            guest_diagnostic(GuestSeverity::Warning, category)
+                .with_range(range(0, 1))
+                .with_actions(vec![
+                    action("quickFix"),
+                    action("quickFix.suppressRule.inline"),
+                ]),
+        ],
+    )
+}
+
+fn pull_with_fixes(project: &Project, path: &str) -> Vec<biome_diagnostics::serde::Diagnostic> {
+    project
+        .workspace
+        .pull_diagnostics(PullDiagnosticsParams {
+            project_key: project.project_key,
+            path: BiomePath::new(path),
+            categories: RuleCategories::default(),
+            only: Vec::new(),
+            skip: Vec::new(),
+            enabled_rules: Vec::new(),
+            include_code_fix: true,
+            inline_config: None,
+            max_diagnostics: None,
+            diagnostic_level: Severity::Hint,
+            enforce_assist: false,
+        })
+        .unwrap()
+        .diagnostics
+}
+
+/// The fixes of a guest diagnostic become code suggestions when the caller
+/// asks for them, and the diagnostic is then fixable. Suppressions aren't
+/// suggested.
+#[test]
+fn guest_fixes_become_code_suggestions() {
+    let project = project(
+        &guest_with_actions("svcsuggest", "lint/style/noThing"),
+        &[("/project/a.svcsuggest", "abc\n")],
+        entry(),
+    )
+    .unwrap();
+    project.open("/project/a.svcsuggest");
+    let diagnostics = pull_with_fixes(&project, "/project/a.svcsuggest");
+    assert!(
+        diagnostics[0]
+            .tags()
+            .contains(biome_diagnostics::DiagnosticTags::FIXABLE)
+    );
+    let json = serde_json::to_string(&diagnostics[0]).unwrap();
+    assert_eq!(json.matches("codeSuggestion").count(), 1, "{json}");
+    assert!(json.contains("Safe fix: "), "{json}");
+
+    let diagnostics = project.diagnostics("/project/a.svcsuggest");
+    assert!(
+        !diagnostics[0]
+            .tags()
+            .contains(biome_diagnostics::DiagnosticTags::FIXABLE)
+    );
+    let json = serde_json::to_string(&diagnostics[0]).unwrap();
+    assert!(!json.contains("codeSuggestion"), "{json}");
+}
+
+#[test]
+fn guest_action_kinds_map_to_biome_categories() {
+    for (kind, expected) in [
+        ("quickFix", "quickfix.biome"),
+        ("quickFix.useThing", "quickfix.biome.useThing"),
+        (
+            "quickFix.suppressRule.inline",
+            "quickfix.suppressRule.inline.biome",
+        ),
+        (
+            "quickFix.suppressRule.topLevel",
+            "quickfix.suppressRule.topLevel.biome",
+        ),
+        ("source.fixAll", "source.fixAll.biome"),
+        ("source.fixAll.useThing", "source.fixAll.biome"),
+        ("source", "source.biome"),
+        ("source.sortThings", "source.biome.sortThings"),
+        ("refactor", "refactor.biome"),
+        ("refactor.extract", "refactor.extract.biome"),
+        ("other", "other.biome"),
+    ] {
+        assert_eq!(super::action_category(kind).to_str(), expected, "{kind}");
+    }
+}
+
 /// The formatter settings of the overrides that include a file reach the
 /// plugin as the override configuration of the call.
 #[test]
@@ -1242,6 +1783,26 @@ fn global_keys_reach_the_plugin_as_options() {
     );
 }
 
+/// An error without a category is a syntax error, so it is reported once, by
+/// `parse`, and not again as a lint result.
+#[test]
+fn an_uncategorised_error_is_reported_once() {
+    let error = GuestDiagnostic::new(GuestSeverity::Error, vec![GuestSpan::plain("A thing.")]);
+    let project = project(
+        &guest_reporting("svcnocat", vec![error]),
+        &[("/project/a.svcnocat", "abc")],
+        entry(),
+    )
+    .unwrap();
+    project.open("/project/a.svcnocat");
+    let result = project.pull("/project/a.svcnocat", None, Severity::Hint, false);
+    assert_eq!(
+        (result.errors, result.diagnostics.len()),
+        (1, 1),
+        "{result:#?}"
+    );
+}
+
 /// Additive plugins follow the same switches as the plugin of the file: with
 /// the top-level formatter off, only the one whose own switch is on runs.
 #[test]
@@ -1284,6 +1845,123 @@ fn additive_plugins_follow_their_formatter_switches() {
     .unwrap();
     project.open("/project/a.svcsw");
     assert_eq!(project.format("/project/a.svcsw").unwrap(), "abc\n[on]");
+}
+
+fn selectors(selectors: &[&str]) -> Vec<AnalyzerSelector> {
+    selectors
+        .iter()
+        .map(|selector| AnalyzerSelector::from_str(selector).unwrap())
+        .collect()
+}
+
+/// `only` with a rule of the plugin's language runs the plugin, and a rule
+/// of another language or a built-in rule doesn't.
+#[test]
+fn only_selects_rules_by_language() {
+    let project = project_with_modules(
+        &[
+            ("/project/only.wasm", &lint_guest("svconly")),
+            ("/project/other.wasm", &lint_guest("svcother")),
+        ],
+        &[("/project/a.svconly", "abc\n")],
+        plugins(&["./only.wasm", "./other.wasm"]),
+    )
+    .unwrap();
+    project.open("/project/a.svconly");
+    let count = |only: &[&str]| {
+        project
+            .workspace
+            .pull_diagnostics(PullDiagnosticsParams {
+                project_key: project.project_key,
+                path: BiomePath::new("/project/a.svconly"),
+                categories: RuleCategories::default(),
+                only: selectors(only),
+                skip: Vec::new(),
+                enabled_rules: Vec::new(),
+                include_code_fix: false,
+                inline_config: None,
+                max_diagnostics: None,
+                diagnostic_level: Severity::Hint,
+                enforce_assist: false,
+            })
+            .unwrap()
+            .diagnostics
+            .len()
+    };
+    assert_eq!(count(&["svconly/style/noThing"]), 1);
+    assert_eq!(count(&["svcother/style/noThing"]), 0);
+    assert_eq!(count(&["style/useConst"]), 0);
+}
+
+/// The plugin gets the rules of its language that `only` and `skip` select.
+#[test]
+fn the_request_names_the_selected_rules() {
+    let fs = MemoryFileSystem::default();
+    fs.insert(
+        Utf8PathBuf::from("/project/plugin.wasm"),
+        lint_guest("svcreq").bytes(),
+    );
+    let mut settings = crate::settings::Settings::default();
+    settings
+        .merge_with_configuration(
+            Configuration {
+                plugins: Some(Plugins(vec![PluginConfiguration::PathWithOptions(entry())])),
+                ..Default::default()
+            },
+            Some(Utf8PathBuf::from("/project")),
+            vec![],
+        )
+        .unwrap();
+    let (plugins, diagnostics) =
+        super::load_language_plugins(&fs, Utf8Path::new("/project"), &settings);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let request = plugins.languages[0].lint_request(
+        vec![AnalysisCategory::Lint],
+        &selectors(&[
+            "svcreq/style/noThing",
+            "svcother/style/noThing",
+            "style/useConst",
+        ]),
+        &selectors(&["svcreq/style/noOther"]),
+        None,
+    );
+    assert_eq!(request.only, ["style/noThing"]);
+    assert_eq!(request.skip, ["style/noOther"]);
+}
+
+/// A selector whose language no loaded plugin provides, such as a mistyped
+/// `lint/` prefix, is an error instead of selecting nothing.
+#[test]
+fn a_selector_of_an_unknown_language_is_an_error() {
+    let project = project(
+        &lint_guest("svcunknown"),
+        &[
+            ("/project/a.svcunknown", "abc\n"),
+            ("/project/b.json", "{}"),
+        ],
+        entry(),
+    )
+    .unwrap();
+    for path in ["/project/a.svcunknown", "/project/b.json"] {
+        project.open(path);
+        let result = project.workspace.pull_diagnostics(PullDiagnosticsParams {
+            project_key: project.project_key,
+            path: BiomePath::new(path),
+            categories: RuleCategories::default(),
+            only: selectors(&["lnit/suspicious/noDebugger"]),
+            skip: Vec::new(),
+            enabled_rules: Vec::new(),
+            include_code_fix: false,
+            inline_config: None,
+            max_diagnostics: None,
+            diagnostic_level: Severity::Hint,
+            enforce_assist: false,
+        });
+        assert!(
+            matches!(result, Err(crate::WorkspaceError::UnknownPluginLanguage(_))),
+            "{path}: {result:?}"
+        );
+    }
 }
 
 /// With the formatter of a file's language off, the additive plugins whose
@@ -1383,6 +2061,155 @@ fn additive_plugins_format_when_the_language_formatter_is_off() {
             .unwrap();
         assert_eq!(on_type.as_code(), "", "{path}");
     }
+}
+
+/// An uncategorised error of a lint answer is dropped only when `parse`
+/// reported the same error, so a guest that gives it only for lint requests
+/// still has it reported.
+#[test]
+fn uncategorised_lint_errors_are_dropped_only_when_parse_reported_them() {
+    let range = biome_plugin_types::ByteRange::new(1, 3).unwrap();
+    let error = GuestDiagnostic::new(GuestSeverity::Error, vec![GuestSpan::plain("Bad.")])
+        .with_range(range);
+    let parsed = biome_parser::diagnostic::ParseDiagnostic::new(
+        "Bad.",
+        biome_rowan::TextRange::new(1.into(), 3.into()),
+    );
+    let elsewhere = biome_parser::diagnostic::ParseDiagnostic::new(
+        "Bad.",
+        biome_rowan::TextRange::new(0.into(), 1.into()),
+    );
+    assert!(super::reported_by_parse(&error, &[parsed]));
+    assert!(!super::reported_by_parse(&error, &[elsewhere]));
+    assert!(!super::reported_by_parse(&error, &[]));
+}
+
+/// Pulls the diagnostics of `path` with `only`.
+fn pull_only(
+    project: &Project,
+    path: &str,
+    only: &[&str],
+) -> Result<PullDiagnosticsResult, crate::WorkspaceError> {
+    project.workspace.pull_diagnostics(PullDiagnosticsParams {
+        project_key: project.project_key,
+        path: BiomePath::new(path),
+        categories: RuleCategories::default(),
+        only: selectors(only),
+        skip: Vec::new(),
+        enabled_rules: Vec::new(),
+        include_code_fix: false,
+        inline_config: None,
+        max_diagnostics: None,
+        diagnostic_level: Severity::Hint,
+        enforce_assist: false,
+    })
+}
+
+/// A selector of a language that the nested configuration of one package
+/// loads selects nothing in the files of the other configurations instead of
+/// failing there.
+#[test]
+fn a_selector_of_a_language_of_a_nested_configuration_is_accepted() {
+    let project = project_with_modules(
+        &[("/project/pkg/plugin.wasm", &lint_guest("svcnested"))],
+        &[
+            ("/project/pkg/a.svcnested", "abc\n"),
+            ("/project/b.json", "{}"),
+        ],
+        Configuration::default(),
+    )
+    .unwrap();
+    project
+        .workspace
+        .update_settings(UpdateSettingsParams {
+            project_key: project.project_key,
+            configuration: Configuration {
+                root: Some(false.into()),
+                plugins: Some(Plugins(vec![PluginConfiguration::PathWithOptions(entry())])),
+                ..Default::default()
+            },
+            workspace_directory: Some(BiomePath::new("/project/pkg")),
+            extended_configurations: Default::default(),
+            module_graph_resolution_kind: ModuleGraphResolutionKind::None,
+        })
+        .unwrap();
+    project.open("/project/b.json");
+    let result = pull_only(&project, "/project/b.json", &["svcnested/style/noThing"]).unwrap();
+    assert!(result.diagnostics.is_empty(), "{result:#?}");
+}
+
+/// A selector of a language that only another workspace loads is an error:
+/// the registry of languages is shared by the process, the selector isn't.
+#[test]
+fn a_selector_of_a_language_of_another_workspace_is_an_error() {
+    let _elsewhere = project(
+        &lint_guest("svcelsewhere"),
+        &[("/project/a.svcelsewhere", "abc\n")],
+        entry(),
+    )
+    .unwrap();
+    let project = project(
+        &plain_guest("svcelsewhereother"),
+        &[("/project/b.json", "{}")],
+        entry(),
+    )
+    .unwrap();
+    project.open("/project/b.json");
+    let result = pull_only(&project, "/project/b.json", &["svcelsewhere/style/noThing"]);
+    assert!(
+        matches!(result, Err(crate::WorkspaceError::UnknownPluginLanguage(_))),
+        "{result:?}"
+    );
+}
+
+/// A rule that the plugin doesn't declare gets the generic category, even
+/// when it is named like one of Biome's rules.
+#[test]
+fn an_undeclared_rule_gets_the_plugin_category() {
+    let project = project(
+        &guest_reporting(
+            "svcundeclared",
+            vec![guest_diagnostic(
+                GuestSeverity::Warning,
+                "lint/style/useConst",
+            )],
+        ),
+        &[("/project/a.svcundeclared", "abc\n")],
+        entry(),
+    )
+    .unwrap();
+    project.open("/project/a.svcundeclared");
+    let diagnostics = project.diagnostics("/project/a.svcundeclared");
+    assert_eq!(
+        diagnostics[0].category().map(|category| category.name()),
+        Some("plugin"),
+        "{diagnostics:#?}"
+    );
+}
+
+/// A declared lint rule reported as an assist action gets the generic
+/// category, because the plugin declares no such action.
+#[test]
+fn a_rule_reported_with_another_kind_gets_the_plugin_category() {
+    let project = project(
+        &guest_reporting(
+            "svcwrongkind",
+            vec![guest_diagnostic(
+                GuestSeverity::Information,
+                "assist/style/noThing",
+            )],
+        ),
+        &[("/project/a.svcwrongkind", "abc\n")],
+        entry(),
+    )
+    .unwrap();
+    project.open("/project/a.svcwrongkind");
+    let diagnostics = project.diagnostics("/project/a.svcwrongkind");
+    assert_eq!(
+        diagnostics[0].category().map(|category| category.name()),
+        Some("plugin"),
+        "{diagnostics:#?}"
+    );
 }
 
 #[test]
@@ -1560,4 +2387,66 @@ fn inline_formatter_options_reach_whole_file_and_range_calls() {
             "{output:?}"
         );
     }
+}
+
+#[test]
+fn syntax_only_warnings_do_not_block_formatting() {
+    let mut guest = keyed_guest("svcPlain", "svcplain");
+    guest.add(
+        "syntax",
+        &serde_json::to_vec(
+            &Analysis::new()
+                .with_diagnostics(vec![guest_diagnostic(GuestSeverity::Warning, "parse")]),
+        )
+        .unwrap(),
+    );
+    let lint_guest = guest_with_actions("svcsynwarn", "parse");
+    for (guest, path, actions) in [
+        (&guest, "/project/a.svcplain", false),
+        (&lint_guest, "/project/a.svcsynwarn", false),
+        (&lint_guest, "/project/a.svcsynwarn", true),
+    ] {
+        let project = project(guest, &[(path, "abc")], entry()).unwrap();
+        project.open(path);
+        let result = project
+            .workspace
+            .pull_diagnostics(PullDiagnosticsParams {
+                project_key: project.project_key,
+                path: BiomePath::new(path),
+                categories: RuleCategoriesBuilder::default().with_syntax().build(),
+                only: vec![],
+                skip: vec![],
+                enabled_rules: vec![],
+                include_code_fix: actions,
+                inline_config: None,
+                max_diagnostics: None,
+                diagnostic_level: Severity::Hint,
+                enforce_assist: false,
+            })
+            .unwrap();
+        assert_eq!((result.errors, result.warnings), (0, 1), "{result:#?}");
+        assert_eq!(
+            result.diagnostics[0]
+                .tags()
+                .contains(biome_diagnostics::DiagnosticTags::FIXABLE),
+            actions
+        );
+        assert_eq!(project.format(path).unwrap(), "abc\n");
+    }
+}
+
+#[test]
+fn syntax_diagnostics_dropped_by_the_host_are_counted() {
+    let mut guest = keyed_guest("svcPlain", "svcplain");
+    let hint = GuestDiagnostic::new(GuestSeverity::Hint, Vec::new()).with_category("parse");
+    guest.add(
+        "syntax",
+        &serde_json::to_vec(&Analysis::new().with_diagnostics(vec![hint; 1005])).unwrap(),
+    );
+    let path = "/project/a.svcplain";
+    let project = project(&guest, &[(path, "abc")], entry()).unwrap();
+    project.open(path);
+    let result = project.pull(path, None, Severity::Hint, false);
+    assert_eq!(result.diagnostics.len(), 1000);
+    assert_eq!(result.skipped_diagnostics, 5);
 }

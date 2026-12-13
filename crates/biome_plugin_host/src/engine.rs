@@ -422,19 +422,32 @@ impl ConfiguredPlugin {
     /// plain dprint plugin reports a parse error as a failed format, which
     /// this returns as [`CallError::Failure`].
     pub fn syntax_diagnostics(&self, path: &str, text: &str) -> Result<Analysis, CallError> {
+        self.syntax_diagnostics_with_counts(path, text, false)
+            .map(|outcome| outcome.analysis)
+    }
+
+    /// Includes diagnostics omitted by the host limit in the skipped count.
+    pub fn syntax_diagnostics_with_counts(
+        &self,
+        path: &str,
+        text: &str,
+        actions: bool,
+    ) -> Result<LintOutcome, CallError> {
         let capabilities = self.capabilities();
         if capabilities.lint {
-            let request = LintRequest::default().with_categories(vec![AnalysisCategory::Syntax]);
+            let request = LintRequest::default()
+                .with_categories(vec![AnalysisCategory::Syntax])
+                .with_actions(actions);
             // Rule diagnostics in the answer to a syntax request are dropped,
             // so they can't block formatting as syntax errors.
-            let mut analysis = self.lint(path, text, &request)?.analysis;
-            analysis.diagnostics.retain(|diagnostic| {
+            let mut outcome = self.lint(path, text, &request)?;
+            outcome.analysis.diagnostics.retain(|diagnostic| {
                 diagnostic
                     .category
                     .as_deref()
                     .is_none_or(|category| category == "parse")
             });
-            return Ok(analysis);
+            return Ok(outcome);
         }
         let id = self.registration.id as i32;
         let max = self.plugin.inner.limits().max_diagnostics;
@@ -447,21 +460,18 @@ impl ConfiguredPlugin {
                         instance.call_getter("get_formatted_text", ())?;
                     }
                     if capabilities.syntax_diagnostics {
-                        instance
-                            .analysis_getter("get_syntax_diagnostics", text, max)
-                            .map(|outcome| outcome.analysis)
+                        instance.analysis_getter("get_syntax_diagnostics", text, max)
                     } else {
-                        Ok(Analysis::new())
+                        Ok(LintOutcome::default())
                     }
                 }
                 2 => {
                     let error = instance.error_text();
                     if capabilities.syntax_diagnostics {
-                        let analysis = instance
-                            .analysis_getter("get_syntax_diagnostics", text, max)?
-                            .analysis;
-                        if !analysis.diagnostics.is_empty() {
-                            return Ok(analysis);
+                        let outcome =
+                            instance.analysis_getter("get_syntax_diagnostics", text, max)?;
+                        if !outcome.analysis.diagnostics.is_empty() {
+                            return Ok(outcome);
                         }
                     }
                     Err(error)

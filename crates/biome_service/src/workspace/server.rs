@@ -1987,7 +1987,13 @@ impl WorkspaceServerWithDb<'_> {
         );
 
         let (diagnostics, errors, warnings, infos, skipped_diagnostics) = if (categories.is_lint()
-            || categories.is_assist())
+            || categories.is_assist()
+            || cfg_select! {
+                feature = "language_plugin" => {
+                    categories.is_syntax() && matches!(state.file_source, DocumentFileSource::Plugin(_))
+                }
+                _ => false,
+            })
             && let Some(lint) = capabilities.analyzer.lint
         {
             #[cfg(feature = "html_embeds")]

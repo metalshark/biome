@@ -11,12 +11,18 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::io;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use biome_analyze::{ActionCategory, OtherActionCategory, RefactorKind, SourceActionKind};
 use biome_configuration::analyzer::AnalyzerSelector;
 use biome_configuration::bool::Bool;
 use biome_console::{MarkupBuf, markup};
-use biome_diagnostics::Severity;
+use biome_diagnostics::advice::CodeSuggestionAdvice;
+use biome_diagnostics::{
+    Advices, Applicability, Category, CodeSuggestion, Diagnostic, DiagnosticTags, Location,
+    LogCategory, MessageAndDescription, PrintDescription, Severity, Visit, category,
+};
 use biome_formatter::rowan::Printed;
 use biome_formatter::{IndentStyle, LineEnding};
 use biome_fs::BiomePath;
@@ -33,7 +39,10 @@ use biome_plugin_host::{
 use biome_plugin_loader::{
     OptionIssue, PluginDiagnostic, PluginLanguageSwitches, PluginToolSwitch, read_language_plugin,
 };
-use biome_plugin_types::{ByteRange, GlobalKey, LanguageInfo, Span, SpanStyle};
+use biome_plugin_types::{
+    Action, Advice, AnalysisCategory, ByteRange, GlobalKey, LanguageInfo, LintRequest, Span,
+    SpanStyle, Tag, TextEdit,
+};
 use biome_resolver::FsWithResolverProxy;
 use biome_rowan::{AstNode, NodeCache, SendNode, TextRange, TextSize};
 use biome_string_case::StrLikeExtension;
@@ -42,8 +51,8 @@ use serde_json::{Map, Value};
 
 use super::{
     AnalyzerCapabilities, Capabilities, DebugCapabilities, DocumentFileSource, EditorCapabilities,
-    EnabledForPath, ExtensionHandler, FormatterCapabilities, ParseResult, ParsedOrigin,
-    ParserCapabilities, SearchCapabilities, format_on_type_noop,
+    EnabledForPath, ExtensionHandler, FormatterCapabilities, LintParams, LintResults, ParseResult,
+    ParsedOrigin, ParserCapabilities, ProcessLint, SearchCapabilities, format_on_type_noop,
 };
 use crate::WorkspaceError;
 use crate::db::WorkspaceDb;
@@ -147,6 +156,8 @@ struct LanguagePlugin {
     /// The switches of the plugin's entry, or of its language in the entry,
     /// unset when the configuration leaves them out.
     formatter: Option<bool>,
+    linter: Option<bool>,
+    assist: Option<bool>,
 }
 
 impl LanguagePlugin {
@@ -156,6 +167,66 @@ impl LanguagePlugin {
             || path
                 .extension()
                 .is_some_and(|extension| self.language.claims_extension(extension))
+    }
+
+    /// The kinds of analysis to request for `path`, given the categories the
+    /// caller asked for and the switches in the settings. Empty when nothing
+    /// should run.
+    fn analysis_categories(
+        &self,
+        settings: &Settings,
+        path: &Utf8Path,
+        categories: biome_analyze::RuleCategories,
+        only: &[AnalyzerSelector],
+    ) -> Vec<AnalysisCategory> {
+        let mut requested = Vec::new();
+        // Other selectors never select the rules of this plugin.
+        if !self.plugin.plugin().shape().capabilities.lint
+            || (!only.is_empty() && self.rule_filters(only).next().is_none())
+        {
+            return requested;
+        }
+        if linter_on(settings, path, Some(self))
+            && categories.contains(biome_analyze::RuleCategory::Lint)
+        {
+            requested.push(AnalysisCategory::Lint);
+        }
+        if assist_on(settings, path, Some(self))
+            && categories.contains(biome_analyze::RuleCategory::Action)
+        {
+            requested.push(AnalysisCategory::Assist);
+        }
+        requested
+    }
+
+    /// Returns the rules of this plugin's language among `selectors`, as
+    /// `<group>/<rule>`.
+    fn rule_filters(&self, selectors: &[AnalyzerSelector]) -> impl Iterator<Item = &'static str> {
+        selectors.iter().filter_map(move |selector| match selector {
+            AnalyzerSelector::LanguageRule(rule)
+                if rule.language() == self.language.key.as_str() =>
+            {
+                Some(rule.rule())
+            }
+            _ => None,
+        })
+    }
+
+    /// Returns a request for the analyses in `categories`, limited to the
+    /// rules that `only` and `skip` select in this plugin's language.
+    fn lint_request(
+        &self,
+        categories: Vec<AnalysisCategory>,
+        only: &[AnalyzerSelector],
+        skip: &[AnalyzerSelector],
+        suppression_reason: Option<String>,
+    ) -> LintRequest {
+        let mut request = LintRequest::default()
+            .with_categories(categories)
+            .with_only(self.rule_filters(only).map(str::to_owned).collect())
+            .with_skip(self.rule_filters(skip).map(str::to_owned).collect());
+        request.suppression_reason = suppression_reason;
+        request
     }
 
     fn name(&self) -> String {
@@ -506,6 +577,8 @@ fn load_one<'a>(
             order,
             additive: matching.additive,
             formatter: switch(key, |switches| switches.formatter),
+            linter: switch(key, |switches| switches.linter),
+            assist: switch(key, |switches| switches.assist),
             language,
             plugin: configured.clone(),
         });
@@ -733,8 +806,8 @@ impl ExtensionHandler for PluginFileHandler {
         Capabilities {
             enabled_for_path: EnabledForPath {
                 formatter: Some(formatter_enabled),
-                linter: None,
-                assist: None,
+                linter: Some(linter_enabled),
+                assist: Some(assist_enabled),
                 search: None,
             },
             parser: ParserCapabilities {
@@ -750,7 +823,7 @@ impl ExtensionHandler for PluginFileHandler {
                 debug_semantic_model: None,
             },
             analyzer: AnalyzerCapabilities {
-                lint: None,
+                lint: Some(lint),
                 code_actions: None,
                 rename: None,
                 fix_all: None,
@@ -807,14 +880,51 @@ fn formatter_on(settings: &Settings, path: &Utf8Path, plugin: Option<&LanguagePl
     )
 }
 
+/// Additive plugins only format, as in dprint, so they never lint or assist.
+fn linter_on(settings: &Settings, path: &Utf8Path, plugin: Option<&LanguagePlugin>) -> bool {
+    !plugin.is_some_and(|plugin| plugin.additive)
+        && tool_on(
+            settings,
+            path,
+            plugin.and_then(|plugin| plugin.linter),
+            settings.linter.enabled,
+            |pattern| pattern.linter.enabled,
+        )
+}
+
+fn assist_on(settings: &Settings, path: &Utf8Path, plugin: Option<&LanguagePlugin>) -> bool {
+    !plugin.is_some_and(|plugin| plugin.additive)
+        && tool_on(
+            settings,
+            path,
+            plugin.and_then(|plugin| plugin.assist),
+            settings.assist.enabled,
+            |pattern| pattern.assist.enabled,
+        )
+}
+
 fn formatter_enabled(path: &Utf8Path, settings: &SettingsWithEditor) -> bool {
     let settings = settings.effective_settings();
     plugin_for_path(settings, path).is_some_and(|plugin| formatter_on(settings, path, Some(plugin)))
 }
 
+fn linter_enabled(path: &Utf8Path, settings: &SettingsWithEditor) -> bool {
+    let settings = settings.effective_settings();
+    plugin_for_path(settings, path).is_some_and(|plugin| {
+        plugin.plugin.plugin().lint_info().is_some() && linter_on(settings, path, Some(plugin))
+    })
+}
+
+fn assist_enabled(path: &Utf8Path, settings: &SettingsWithEditor) -> bool {
+    let settings = settings.effective_settings();
+    plugin_for_path(settings, path).is_some_and(|plugin| {
+        plugin.plugin.plugin().lint_info().is_some() && assist_on(settings, path, Some(plugin))
+    })
+}
+
 /// Builds the stand-in tree. A plugin with the lint extension also reports
 /// its syntax errors here, so they block formatting as Biome's own parse
-/// errors do.
+/// errors do. Lesser syntax diagnostics are reported by `lint`.
 fn parse(
     path: &BiomePath,
     file_source: DocumentFileSource,
@@ -1167,6 +1277,187 @@ fn debug_formatter_ir(
         .map_err(|error| plugin.error(error))
 }
 
+fn lint(params: LintParams) -> LintResults {
+    let mut process_lint = ProcessLint::new(&params);
+    let mut failures = Vec::new();
+    let settings = params.settings.as_ref();
+
+    if let Some(plugin) = plugin_for(settings, &params.language, params.path.as_path()) {
+        let categories = plugin.analysis_categories(
+            params.settings.effective_settings(),
+            params.path.as_path(),
+            params.categories,
+            params.only,
+        );
+        let capabilities = plugin.plugin.plugin().shape().capabilities;
+        let syntax_only = categories.is_empty()
+            && !plugin.additive
+            && (capabilities.lint || capabilities.syntax_diagnostics)
+            && params.categories.is_syntax();
+        if syntax_only || !categories.is_empty() {
+            let text = params
+                .parsed_source
+                .tree::<PluginRoot>(&params.workspace_db)
+                .text();
+            let path = guest_path(settings, params.path.as_path());
+            let result = if syntax_only {
+                plugin
+                    .plugin
+                    .syntax_diagnostics_with_counts(&path, &text, params.pull_code_actions)
+            } else {
+                let mut kinds = categories.clone();
+                if kinds.contains(&AnalysisCategory::Lint) {
+                    kinds.push(AnalysisCategory::Syntax);
+                }
+                let request = plugin
+                    .lint_request(
+                        kinds,
+                        params.only,
+                        params.skip,
+                        params.suppression_reason.clone(),
+                    )
+                    .with_actions(params.pull_code_actions);
+                plugin.plugin.lint(&path, &text, &request)
+            };
+            match result {
+                Ok(outcome) => {
+                    let parse_errors = params.parsed_source.diagnostics(&params.workspace_db);
+                    for mut diagnostic in outcome.analysis.diagnostics {
+                        let category = diagnostic.category.take();
+                        if syntax_only {
+                            if severity(diagnostic.severity) >= Severity::Error {
+                                continue;
+                            }
+                        } else if !requested(&categories, category.as_deref(), diagnostic.severity)
+                        {
+                            continue;
+                        }
+                        if category.is_none() && reported_by_parse(&diagnostic, parse_errors) {
+                            continue;
+                        }
+                        // The guest may send actions that weren't asked for.
+                        if !params.pull_code_actions {
+                            diagnostic.actions.clear();
+                        }
+                        process_lint.process_diagnostic(
+                            category.as_deref(),
+                            severity(diagnostic.severity),
+                            tags(&diagnostic.tags).is_internal(),
+                            |severity| {
+                                biome_diagnostics::serde::Diagnostic::new(GuestDiagnostic::new(
+                                    plugin,
+                                    diagnostic,
+                                    category.as_deref(),
+                                    severity,
+                                    &text,
+                                ))
+                            },
+                        );
+                    }
+                    process_lint.skip(u32::try_from(outcome.dropped).unwrap_or(u32::MAX));
+                }
+                // The parser already reports failures of the syntax export.
+                Err(_) if syntax_only => {}
+                Err(error) => failures.push(biome_diagnostics::Error::from(plugin.error(error))),
+            }
+        }
+    }
+
+    process_lint.into_result(
+        params.parsed_source.serde_diagnostics(&params.workspace_db),
+        failures,
+    )
+}
+
+/// Whether `parse` already reported `diagnostic`, an uncategorised diagnostic
+/// of a lint answer: it reports the errors without a category that the guest
+/// gives for a syntax request, with the same range and message.
+fn reported_by_parse(
+    diagnostic: &biome_plugin_types::Diagnostic,
+    parse_errors: &[ParseDiagnostic],
+) -> bool {
+    if severity(diagnostic.severity) < Severity::Error {
+        return false;
+    }
+    let span = diagnostic
+        .range
+        .map_or_else(|| TextRange::empty(TextSize::from(0)), text_range);
+    let message: String = diagnostic
+        .message
+        .iter()
+        .map(|span| span.text.as_str())
+        .collect();
+    parse_errors
+        .iter()
+        .any(|error| error.span() == Some(span) && PrintDescription(error).to_string() == message)
+}
+
+/// Whether a diagnostic of `category` and `severity` is a result of the
+/// analyses in `categories`. A guest may answer with more than was asked for,
+/// and only the requested kinds are reported.
+fn requested(
+    categories: &[AnalysisCategory],
+    category: Option<&str>,
+    severity: biome_plugin_types::Severity,
+) -> bool {
+    match category {
+        Some(category) if category.starts_with("assist/") => {
+            categories.contains(&AnalysisCategory::Assist)
+        }
+        // Syntax errors are reported by `parse`.
+        Some("parse") if severity >= biome_plugin_types::Severity::Error => false,
+        // Suppression problems and uncategorised diagnostics count as lint
+        // results.
+        _ => categories.contains(&AnalysisCategory::Lint),
+    }
+}
+
+/// Maps the kind of a guest action, such as `quickFix` or
+/// `source.fixAll.myRule`, to Biome's category of code actions, which appends
+/// `.biome` to the kind it reports to editors.
+fn action_category(kind: &str) -> ActionCategory {
+    let (base, tag) = kind.split_once('.').unwrap_or((kind, ""));
+    match base {
+        "quickFix" if tag.starts_with("suppressRule.topLevel") => {
+            ActionCategory::Other(OtherActionCategory::ToplevelSuppression)
+        }
+        "quickFix" if tag.starts_with("suppressRule") => {
+            ActionCategory::Other(OtherActionCategory::InlineSuppression)
+        }
+        "quickFix" => ActionCategory::QuickFix(tag.to_string().into()),
+        "source" if tag.is_empty() => ActionCategory::Source(SourceActionKind::None),
+        "source" if tag == "fixAll" || tag.starts_with("fixAll.") => {
+            ActionCategory::Source(SourceActionKind::FixAll)
+        }
+        "source" => ActionCategory::Source(SourceActionKind::Other(tag.to_string().into())),
+        "refactor" if tag.is_empty() => ActionCategory::Refactor(RefactorKind::None),
+        "refactor" => ActionCategory::Refactor(RefactorKind::Other(tag.to_string().into())),
+        _ => ActionCategory::Other(OtherActionCategory::Generic(kind.to_string().into())),
+    }
+}
+
+/// Converts a guest action on `text` to a code suggestion, whose edit spans
+/// the whole text as Biome's own suggestions do.
+fn code_suggestion(action: &Action, text: &str) -> CodeSuggestion {
+    let span = match (action.edits.first(), action.edits.last()) {
+        (Some(first), Some(last)) => TextRange::new(
+            TextSize::from(first.range.start()),
+            TextSize::from(last.range.end()),
+        ),
+        _ => TextRange::empty(TextSize::from(0)),
+    };
+    CodeSuggestion {
+        span,
+        applicability: match action.applicability {
+            biome_plugin_types::Applicability::Always => Applicability::Always,
+            biome_plugin_types::Applicability::MaybeIncorrect => Applicability::MaybeIncorrect,
+        },
+        msg: markup_of(&action.message),
+        suggestion: diff_of_edits(text, &action.edits),
+        labels: Vec::new(),
+    }
+}
+
 fn text_range(range: ByteRange) -> TextRange {
     TextRange::new(TextSize::from(range.start()), TextSize::from(range.end()))
 }
@@ -1195,6 +1486,235 @@ fn severity(severity: biome_plugin_types::Severity) -> Severity {
         biome_plugin_types::Severity::Error => Severity::Error,
         biome_plugin_types::Severity::Fatal => Severity::Fatal,
     }
+}
+
+fn log_category(category: biome_plugin_types::LogCategory) -> LogCategory {
+    match category {
+        biome_plugin_types::LogCategory::None => LogCategory::None,
+        biome_plugin_types::LogCategory::Info => LogCategory::Info,
+        biome_plugin_types::LogCategory::Warn => LogCategory::Warn,
+        biome_plugin_types::LogCategory::Error => LogCategory::Error,
+    }
+}
+
+/// Maps the tags of a guest diagnostic. `Fixable` is left out, because a
+/// diagnostic is fixable when it carries a code suggestion.
+fn tags(tags: &[Tag]) -> DiagnosticTags {
+    tags.iter()
+        .map(|tag| match tag {
+            Tag::Fixable => DiagnosticTags::empty(),
+            Tag::Internal => DiagnosticTags::INTERNAL,
+            Tag::UnnecessaryCode => DiagnosticTags::UNNECESSARY_CODE,
+            Tag::DeprecatedCode => DiagnosticTags::DEPRECATED_CODE,
+            Tag::Verbose => DiagnosticTags::VERBOSE,
+        })
+        .fold(DiagnosticTags::empty(), DiagnosticTags::union)
+}
+
+/// A diagnostic reported by a plugin, in Biome's diagnostic model.
+///
+/// Declared rules use language-qualified categories. Undeclared rules fall
+/// back to `plugin`. The workspace and CLI supply the path and source text.
+#[derive(Debug, Diagnostic)]
+struct GuestDiagnostic {
+    #[category]
+    category: &'static Category,
+    #[severity]
+    severity: Severity,
+    #[message]
+    #[description]
+    message: MessageAndDescription,
+    #[location(span)]
+    range: Option<TextRange>,
+    #[tags]
+    tags: DiagnosticTags,
+    #[advice]
+    advices: GuestAdvices,
+}
+
+impl GuestDiagnostic {
+    /// Converts `diagnostic`, reported by `plugin` for `text` in `category`,
+    /// with its final `severity`.
+    fn new(
+        plugin: &LanguagePlugin,
+        diagnostic: biome_plugin_types::Diagnostic,
+        category: Option<&str>,
+        severity: Severity,
+        text: &str,
+    ) -> Self {
+        let mut advices = Vec::with_capacity(diagnostic.advices.len() + 2);
+        let rule = category.and_then(|category| {
+            category
+                .split_once('/')
+                .filter(|(kind, _)| matches!(*kind, "lint" | "assist"))
+        });
+        let diagnostic_category = match rule {
+            Some((kind, rule)) => {
+                let name = plugin.name();
+                advices.push(GuestAdvice::Log(
+                    LogCategory::Info,
+                    markup! { "Plugin: "{name} }.to_owned(),
+                ));
+                // A rule's category is `<kind>/<language>/<group>/<rule>`, so
+                // that it is told apart from the rules of other languages.
+                // Categories are kept for the life of the process, so only
+                // the rules that the plugin declares get one.
+                let declared = plugin.plugin.plugin().lint_info().is_some_and(|info| {
+                    let declared_kind = match kind {
+                        "lint" => biome_plugin_types::RuleKind::Lint,
+                        _ => biome_plugin_types::RuleKind::Assist,
+                    };
+                    info.rules.iter().any(|declared| {
+                        declared.kind == declared_kind
+                            && rule.split_once('/').is_some_and(|(group, name)| {
+                                declared.group == group && declared.name == name
+                            })
+                    })
+                });
+                if declared {
+                    biome_diagnostics::register_category(
+                        &format!("{kind}/{}/{rule}", plugin.language.key.as_str()),
+                        diagnostic.link.as_deref(),
+                    )
+                } else {
+                    category!("plugin")
+                }
+            }
+            // A suppression category is one of Biome's.
+            None => category
+                .and_then(|category| category.parse().ok())
+                .unwrap_or(category!("plugin")),
+        };
+        advices.extend(
+            diagnostic
+                .advices
+                .into_iter()
+                .map(|advice| GuestAdvice::new(advice, text)),
+        );
+        // As for Biome's rules, only the fixes of the rule are suggested,
+        // not its suppressions.
+        let suggestions: Vec<_> = diagnostic
+            .actions
+            .iter()
+            .filter(|action| {
+                matches!(
+                    action_category(&action.category.kind),
+                    ActionCategory::QuickFix(_)
+                )
+            })
+            .map(|action| {
+                let suggestion = code_suggestion(action, text);
+                GuestAdvice::Suggestion(CodeSuggestionAdvice {
+                    applicability: suggestion.applicability,
+                    msg: suggestion.msg,
+                    suggestion: suggestion.suggestion,
+                })
+            })
+            .collect();
+        let mut tags = tags(&diagnostic.tags);
+        if !suggestions.is_empty() {
+            tags |= DiagnosticTags::FIXABLE;
+        }
+        if let Some(link) = diagnostic.link {
+            advices.push(GuestAdvice::Log(
+                LogCategory::Info,
+                markup! { "Learn more: "{link}}.to_owned(),
+            ));
+        }
+        advices.extend(suggestions);
+        Self {
+            category: diagnostic_category,
+            severity,
+            message: markup_of(&diagnostic.message).into(),
+            range: diagnostic.range.map(text_range),
+            tags,
+            advices: GuestAdvices(advices),
+        }
+    }
+}
+
+/// An advice of a guest diagnostic, with its text resolved.
+#[derive(Debug)]
+enum GuestAdvice {
+    Log(LogCategory, MarkupBuf),
+    List(Vec<MarkupBuf>),
+    Frame(TextRange),
+    Command(String),
+    Diff(biome_text_edit::TextEdit),
+    Group(MarkupBuf, GuestAdvices),
+    Suggestion(CodeSuggestionAdvice<MarkupBuf>),
+}
+
+impl GuestAdvice {
+    fn new(advice: Advice, text: &str) -> Self {
+        match advice {
+            Advice::Log(log) => Self::Log(log_category(log.category), markup_of(&log.message)),
+            Advice::List(list) => {
+                Self::List(list.items.iter().map(|item| markup_of(item)).collect())
+            }
+            Advice::Frame(frame) => Self::Frame(text_range(frame.range)),
+            Advice::Command(command) => Self::Command(command.command),
+            Advice::Diff(diff) => Self::Diff(diff_of_edits(text, &diff.edits)),
+            Advice::Group(group) => Self::Group(
+                markup_of(&group.title),
+                GuestAdvices(
+                    group
+                        .advices
+                        .into_iter()
+                        .map(|advice| Self::new(advice.into(), text))
+                        .collect(),
+                ),
+            ),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct GuestAdvices(Vec<GuestAdvice>);
+
+impl Advices for GuestAdvices {
+    fn record(&self, visitor: &mut dyn Visit) -> io::Result<()> {
+        for advice in &self.0 {
+            match advice {
+                GuestAdvice::Log(category, message) => visitor.record_log(*category, message)?,
+                GuestAdvice::List(items) => {
+                    let items: Vec<_> = items
+                        .iter()
+                        .map(|item| item as &dyn biome_console::fmt::Display)
+                        .collect();
+                    visitor.record_list(&items)?;
+                }
+                GuestAdvice::Frame(range) => {
+                    visitor.record_frame(Location::builder().span(range).build())?;
+                }
+                GuestAdvice::Command(command) => visitor.record_command(command)?,
+                GuestAdvice::Diff(diff) => visitor.record_diff(diff)?,
+                GuestAdvice::Group(title, advices) => visitor.record_group(title, advices)?,
+                GuestAdvice::Suggestion(suggestion) => suggestion.record(visitor)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The diff that `edits`, sorted and not overlapping as the host checks,
+/// make to `text`.
+fn diff_of_edits(text: &str, edits: &[TextEdit]) -> biome_text_edit::TextEdit {
+    let mut builder = biome_text_edit::TextEdit::builder();
+    let mut cursor = 0;
+    for edit in edits {
+        let start = edit.range.start() as usize;
+        let end = edit.range.end() as usize;
+        if cursor < start {
+            builder.equal(&text[cursor..start]);
+        }
+        builder.with_unicode_words_diff(&text[start..end], &edit.replacement);
+        cursor = end;
+    }
+    if cursor < text.len() {
+        builder.equal(&text[cursor..]);
+    }
+    builder.finish()
 }
 
 #[cfg(test)]
