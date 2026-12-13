@@ -117,6 +117,11 @@ pub enum WorkspaceError {
     /// file.
     #[cfg(feature = "language_plugin")]
     LanguagePlugin(LanguagePluginError),
+
+    /// A `<language>/<group>/<rule>` selector names a language that no
+    /// loaded plugin provides.
+    #[cfg(feature = "language_plugin")]
+    UnknownPluginLanguage(UnknownPluginLanguage),
 }
 
 impl WorkspaceError {
@@ -176,6 +181,11 @@ impl WorkspaceError {
             path,
             extension,
         })
+    }
+
+    #[cfg(feature = "language_plugin")]
+    pub fn unknown_plugin_language(selector: String) -> Self {
+        Self::UnknownPluginLanguage(UnknownPluginLanguage { selector })
     }
 
     #[cfg(feature = "plugins")]
@@ -943,6 +953,20 @@ pub struct ConfigurationOutsideProject {
 pub struct LanguagePluginError {
     pub(crate) plugin: String,
     pub(crate) reason: String,
+}
+
+#[cfg(feature = "language_plugin")]
+#[derive(Debug, Diagnostic, Serialize, Deserialize)]
+#[diagnostic(
+    category = "plugin",
+    severity = Error,
+    message(
+        message("No language plugin provides the language of the rule selector "<Emphasis>{self.selector}</Emphasis>"."),
+        description = "No language plugin provides the language of the rule selector {selector}.",
+    ),
+)]
+pub struct UnknownPluginLanguage {
+    pub(crate) selector: String,
 }
 
 #[derive(Debug, Diagnostic, Serialize, Deserialize)]

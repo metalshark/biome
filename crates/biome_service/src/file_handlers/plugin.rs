@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use biome_configuration::analyzer::AnalyzerSelector;
 use biome_configuration::bool::Bool;
 use biome_console::{MarkupBuf, markup};
 use biome_diagnostics::Severity;
@@ -83,6 +84,15 @@ fn is_script_only_component(path: &Utf8Path, source: DocumentFileSource) -> bool
 }
 
 impl LanguagePlugins {
+    /// Whether one of these plugins, additive ones included, is of the
+    /// language `key`.
+    pub(crate) fn provides(&self, key: &str) -> bool {
+        self.languages
+            .iter()
+            .chain(self.additive.iter())
+            .any(|plugin| plugin.language.key.as_str() == key)
+    }
+
     #[cfg(feature = "lang_html")]
     pub(crate) fn formats_component(&self, settings: &Settings, path: &Utf8Path) -> bool {
         !self.languages.is_empty()
@@ -158,6 +168,25 @@ impl LanguagePlugin {
             plugin: self.name(),
             reason: error.to_string(),
         })
+    }
+}
+
+/// Fails when one of `selectors` names a plugin language for which
+/// `is_loaded` is false, such as a mistyped language or built-in prefix: it
+/// would select nothing. A language of a nested configuration counts, so that
+/// a selector may name the rules of a single package.
+pub fn check_selectors<'a>(
+    selectors: impl IntoIterator<Item = &'a AnalyzerSelector>,
+    is_loaded: impl Fn(&str) -> bool,
+) -> Result<(), WorkspaceError> {
+    match selectors.into_iter().find_map(|selector| match selector {
+        AnalyzerSelector::LanguageRule(rule) if !is_loaded(rule.language()) => {
+            Some(rule.to_string())
+        }
+        _ => None,
+    }) {
+        Some(selector) => Err(WorkspaceError::unknown_plugin_language(selector)),
+        None => Ok(()),
     }
 }
 

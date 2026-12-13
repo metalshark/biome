@@ -20,6 +20,8 @@ pub(crate) mod json;
 pub(crate) mod md;
 #[cfg(feature = "language_plugin")]
 pub(crate) mod plugin;
+#[cfg(feature = "language_plugin")]
+pub use plugin::check_selectors;
 #[cfg(all(feature = "lang_js", feature = "lang_html"))]
 pub mod svelte;
 mod unknown;
@@ -2675,7 +2677,7 @@ fn extend_rule_filters(
         match selector {
             AnalyzerSelector::Rule(rule) => filters.push(RuleFilter::from(rule)),
             AnalyzerSelector::Domain(domain) => filters.extend(domain.as_rule_filters()),
-            AnalyzerSelector::Plugin => {}
+            AnalyzerSelector::Plugin | AnalyzerSelector::LanguageRule(_) => {}
         }
     }
 }

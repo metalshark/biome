@@ -1669,6 +1669,10 @@ impl WorkspaceServerWithDb<'_> {
         let (working_directory, settings, query_context) = self
             .project_get_settings_query(&state.db, project_key, &path, inline_config)
             .ok_or_else(WorkspaceError::no_project)?;
+        #[cfg(feature = "language_plugin")]
+        crate::file_handlers::plugin::check_selectors(only.iter().chain(&skip), |key| {
+            self.project_has_plugin_language(project_key, key)
+        })?;
         let capabilities = self.features.get_deprecated_capabilities(state.file_source);
         let fix_all = capabilities
             .analyzer
@@ -1971,6 +1975,10 @@ impl WorkspaceServerWithDb<'_> {
         let (working_directory, settings, query_context) = self
             .project_get_settings_query(&state.db, project_key, &path, inline_config)
             .ok_or_else(WorkspaceError::no_project)?;
+        #[cfg(feature = "language_plugin")]
+        crate::file_handlers::plugin::check_selectors(only.iter().chain(&skip), |key| {
+            self.project_has_plugin_language(project_key, key)
+        })?;
         let capabilities = self.features.get_deprecated_capabilities(state.file_source);
         let parse_errors = state.error_count(
             &settings,
@@ -3357,6 +3365,13 @@ impl WorkspaceServerWithDb<'_> {
         let db = self.db_state.fork();
         let project_db: &dyn ProjectDb = db.deref();
         project_db.get_root_settings(project_key)
+    }
+
+    #[cfg(feature = "language_plugin")]
+    fn project_has_plugin_language(&self, project_key: ProjectKey, key: &str) -> bool {
+        let db = self.db_state.fork();
+        let project_db: &dyn ProjectDb = db.deref();
+        project_db.has_plugin_language(project_key, key)
     }
 
     fn project_get_referenced_files(&self, project_key: ProjectKey) -> Vec<Utf8PathBuf> {

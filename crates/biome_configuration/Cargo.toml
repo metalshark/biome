@@ -18,20 +18,22 @@ publish              = false
 normal = ["biome_html_syntax"]
 
 [features]
-cli          = ["dep:bpaf"]
-lang_css     = ["biome_configuration_macros/lang_css"]
-lang_graphql = ["biome_configuration_macros/lang_graphql"]
-lang_html    = [
+cli             = ["dep:bpaf"]
+lang_css        = ["biome_configuration_macros/lang_css"]
+lang_graphql    = ["biome_configuration_macros/lang_graphql"]
+lang_html       = [
   "dep:biome_html_formatter",
   "dep:biome_html_syntax",
   "biome_configuration_macros/lang_html",
 ]
-lang_js      = ["dep:biome_js_formatter", "biome_configuration_macros/lang_js"]
-lang_json    = ["dep:biome_json_formatter", "biome_configuration_macros/lang_json"]
-lang_md      = ["dep:biome_markdown_formatter", "biome_configuration_macros/lang_md"]
-lang_yaml    = ["dep:biome_yaml_syntax", "biome_configuration_macros/lang_yaml"]
-plugins      = ["dep:biome_plugin_loader"]
-schema       = [
+lang_js         = ["dep:biome_js_formatter", "biome_configuration_macros/lang_js"]
+lang_json       = ["dep:biome_json_formatter", "biome_configuration_macros/lang_json"]
+lang_md         = ["dep:biome_markdown_formatter", "biome_configuration_macros/lang_md"]
+lang_yaml       = ["dep:biome_yaml_syntax", "biome_configuration_macros/lang_yaml"]
+# Accepts the `<language>/<group>/<rule>` selectors of language plugin rules.
+language_plugin = []
+plugins         = ["dep:biome_plugin_loader"]
+schema          = [
   "dep:schemars",
   "biome_analyze/schema",
   "biome_formatter/schema",
@@ -51,7 +53,7 @@ schema       = [
   "lang_json",
   "plugins",
 ]
-test-utils   = []
+test-utils      = []
 
 [[bench]]
 harness = false

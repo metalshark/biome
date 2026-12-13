@@ -93,6 +93,7 @@ lang_yaml       = [
 language_plugin = [
   "dep:biome_plugin_host",
   "dep:biome_plugin_types",
+  "biome_configuration/language_plugin",
   "biome_languages/lang_plugin",
   "biome_plugin_host/engine",
   "plugins",

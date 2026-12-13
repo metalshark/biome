@@ -170,6 +170,19 @@ pub trait ProjectDb: biome_db::Db {
         files
     }
 
+    /// Returns whether the root or a nested settings of the project loads a
+    /// plugin of the language `key`.
+    #[cfg(feature = "language_plugin")]
+    fn has_plugin_language(&self, project_key: ProjectKey, key: &str) -> bool {
+        let Some(project) = self.get_project(&project_key) else {
+            return false;
+        };
+        let root_settings = project.root_settings(self);
+        std::iter::once(&root_settings)
+            .chain(project.nested_settings(self).values())
+            .any(|settings| settings.as_ref().language_plugins.provides(key))
+    }
+
     /// Returns whether a path is force-ignored using a forced negation (`!!`)
     /// as part of `files.includes`.
     fn is_force_ignored(&self, project_key: ProjectKey, path: &Utf8Path) -> bool {

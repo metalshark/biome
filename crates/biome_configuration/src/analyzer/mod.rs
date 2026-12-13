@@ -625,6 +625,83 @@ pub enum AnalyzerSelector {
     Rule(RuleSelector),
     Domain(DomainSelector),
     Plugin,
+    /// A rule of a language plugin.
+    LanguageRule(LanguageRuleSelector),
+}
+
+/// A rule of a language plugin, written `<language>/<group>/<rule>`.
+///
+/// Biome doesn't know the language plugins when it parses a selector, so the
+/// selector is checked only for its shape here, and the workspace reports a
+/// language that no loaded plugin provides. The language can't be `lint`,
+/// `assist` or `plugin`, the prefixes of the other selectors.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub struct LanguageRuleSelector {
+    language: &'static str,
+    rule: &'static str,
+}
+
+impl LanguageRuleSelector {
+    pub fn language(&self) -> &'static str {
+        self.language
+    }
+
+    /// The rule as `<group>/<rule>`, as the plugin names it.
+    pub fn rule(&self) -> &'static str {
+        self.rule
+    }
+}
+
+impl Display for LanguageRuleSelector {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.language, self.rule)
+    }
+}
+
+impl FromStr for LanguageRuleSelector {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let mut parts = s.split('/');
+        let (Some(language), Some(group), Some(rule), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err("A language plugin rule is written `<language>/<group>/<rule>`.");
+        };
+        let is_name = |part: &str| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        };
+        if ![language, group, rule].into_iter().all(is_name)
+            || matches!(language, "lint" | "assist" | PLUGIN_GROUP)
+        {
+            return Err("A language plugin rule is written `<language>/<group>/<rule>`.");
+        }
+        let selector = intern(s);
+        Ok(Self {
+            language: &selector[..language.len()],
+            rule: &selector[language.len() + 1..],
+        })
+    }
+}
+
+/// Returns a `'static` copy of `name`, so that selectors stay `Copy` like
+/// the selectors of built-in rules. Each distinct name is kept once, and
+/// names only come from configuration files and command lines.
+fn intern(name: &str) -> &'static str {
+    static NAMES: std::sync::Mutex<FxHashSet<&'static str>> =
+        std::sync::Mutex::new(FxHashSet::with_hasher(rustc_hash::FxBuildHasher));
+    let mut names = NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(interned) = names.get(name) {
+        return interned;
+    }
+    let interned: &'static str = Box::leak(name.into());
+    names.insert(interned);
+    interned
 }
 
 impl AnalyzerSelector {
@@ -632,7 +709,7 @@ impl AnalyzerSelector {
         match self {
             Self::Rule(rule) => rule.match_rule_name(group_name, rule_name),
             Self::Domain(domain) => domain.match_rule_name(group_name, rule_name),
-            Self::Plugin => false,
+            Self::Plugin | Self::LanguageRule(_) => false,
         }
     }
 }
@@ -661,6 +738,7 @@ impl Display for AnalyzerSelector {
             Self::Rule(group) => Display::fmt(group, f),
             Self::Domain(domain) => Display::fmt(domain, f),
             Self::Plugin => f.write_str(PLUGIN_GROUP),
+            Self::LanguageRule(rule) => Display::fmt(rule, f),
         }
     }
 }
@@ -689,6 +767,13 @@ impl FromStr for AnalyzerSelector {
         RuleSelector::from_str(s)
             .map(Self::Rule)
             .or(DomainSelector::from_str(s).map(Self::Domain))
+            .or_else(|_| {
+                if cfg!(feature = "language_plugin") {
+                    LanguageRuleSelector::from_str(s).map(Self::LanguageRule)
+                } else {
+                    Err("")
+                }
+            })
             .or(Err("The rule, group or domain doesn't exist."))
     }
 }
@@ -699,6 +784,7 @@ impl serde::Serialize for AnalyzerSelector {
             Self::Rule(rule) => rule.serialize(serializer),
             Self::Domain(domain) => domain.serialize(serializer),
             Self::Plugin => serializer.serialize_str(PLUGIN_GROUP),
+            Self::LanguageRule(rule) => serializer.collect_str(rule),
         }
     }
 }
@@ -759,6 +845,7 @@ impl biome_console::fmt::Display for AnalyzerSelector {
             Self::Rule(rule) => f.write_markup(markup! {{rule}}),
             Self::Domain(domain) => f.write_markup(markup! {{domain}}),
             Self::Plugin => f.write_str("plugin/plugin"),
+            Self::LanguageRule(rule) => f.write_str(&rule.to_string()),
         }
     }
 }
@@ -1305,8 +1392,50 @@ impl<G: Deserializable> Deserializable for SeverityOrGroup<G> {
 
 #[cfg(test)]
 mod test {
-    use crate::analyzer::RuleSelector;
+    use crate::analyzer::{AnalyzerSelector, LanguageRuleSelector, RuleSelector};
     use std::str::FromStr;
+
+    #[test]
+    fn language_rule_selector() {
+        let selector = LanguageRuleSelector::from_str("l4g/style/useScriptNaming").unwrap();
+        assert_eq!(selector.language(), "l4g");
+        assert_eq!(selector.rule(), "style/useScriptNaming");
+        assert_eq!(selector.to_string(), "l4g/style/useScriptNaming");
+    }
+
+    /// A mistyped built-in selector is still an error.
+    #[test]
+    fn language_rule_selector_rejects_built_in_names() {
+        for selector in [
+            "lint/style/noFoo",
+            "assist/source/noFoo",
+            "plugin/a/b",
+            "l4g/style",
+            "l4g/style/a/b",
+            "l4g//a",
+            "l4g/st yle/a",
+        ] {
+            assert!(
+                LanguageRuleSelector::from_str(selector).is_err(),
+                "{selector}"
+            );
+        }
+    }
+
+    /// A plugin language may share its name with a built-in group or domain.
+    #[test]
+    fn language_rule_selector_accepts_domain_names() {
+        assert!(LanguageRuleSelector::from_str("vue/style/noThing").is_ok());
+    }
+
+    #[test]
+    fn analyzer_selector_parses_language_rules_with_the_feature() {
+        assert_eq!(
+            AnalyzerSelector::from_str("l4g/style/useScriptNaming").is_ok(),
+            cfg!(feature = "language_plugin")
+        );
+        assert!(AnalyzerSelector::from_str("style/noFoo").is_err());
+    }
 
     #[test]
     fn from_group_and_rule_valid() {
