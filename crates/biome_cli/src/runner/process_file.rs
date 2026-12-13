@@ -289,6 +289,7 @@ impl ProcessFile for () {
 pub(crate) struct WorkspaceFile<'ctx, 'app> {
     guard: FileGuard<'app, dyn Workspace + 'ctx>,
     file: Box<dyn File>,
+    synchronize_workspace: bool,
     pub(crate) path: BiomePath,
 }
 
@@ -312,7 +313,12 @@ impl<'ctx, 'app> WorkspaceFile<'ctx, 'app> {
         })? {
             let guard = FileGuard::borrowed(ctx.workspace(), ctx.project_key(), path.clone())
                 .with_file_path_and_code(path.to_string(), category!("internalError/fs"))?;
-            Ok(Self { guard, path, file })
+            Ok(Self {
+                guard,
+                path,
+                file,
+                synchronize_workspace: ctx.synchronize_workspace(),
+            })
         } else {
             let guard = FileGuard::new(ctx.workspace(), ctx.project_key(), path.clone())
                 .with_file_path_and_code(path.to_string(), category!("internalError/fs"))?;
@@ -328,7 +334,13 @@ impl<'ctx, 'app> WorkspaceFile<'ctx, 'app> {
                 inline_config: None,
                 editor_features: None,
             })?;
-            Ok(Self { guard, path, file })
+            // The guard closes this document before the crawler synchronizes writes.
+            Ok(Self {
+                guard,
+                path,
+                file,
+                synchronize_workspace: false,
+            })
         }
     }
 
@@ -384,7 +396,7 @@ impl<'ctx, 'app> WorkspaceFile<'ctx, 'app> {
                 .with_file_path(self.path.to_string());
             let sync = written.is_ok()
                 && !result.format_with_errors_disabled
-                && ctx.synchronize_workspace();
+                && self.synchronize_workspace;
             // Diagnostics still refer to the transformed text if the write fails.
             report(if !has_diagnostics {
                 String::new()
@@ -685,6 +697,16 @@ mod tests {
             file_features: HashMap::default(),
         };
 
+        ctx.sync = true;
+        {
+            let mut temporary = WorkspaceFile::new(&ctx, path.clone()).unwrap();
+            let status = temporary
+                .finish_processing(&ctx, result_with_diagnostic(UPDATED.into()))
+                .unwrap();
+            assert!(matches!(status, FileStatus::Changed(None)));
+            ctx.messages.lock().unwrap().clear();
+        }
+
         workspace
             .open_file(OpenFileParams {
                 project_key,
@@ -730,6 +752,7 @@ mod tests {
         let mut workspace_file = WorkspaceFile {
             guard: super::FileGuard::borrowed(ctx.workspace(), project_key, path.clone()).unwrap(),
             file: fs.open(&file_path).unwrap(),
+            synchronize_workspace: true,
             path,
         };
         let attempted = "const value = 3;";
