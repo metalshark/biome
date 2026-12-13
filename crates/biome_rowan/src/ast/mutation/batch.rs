@@ -3,7 +3,7 @@ use crate::syntax::SyntaxKind;
 use crate::{AstNode, Language, SyntaxElement, SyntaxNode, SyntaxSlot, SyntaxToken};
 use biome_text_edit::{TextEdit, TextEditBuilder};
 use biome_text_size::{TextRange, TextSize};
-use std::{cmp, collections::BinaryHeap};
+use std::{borrow::Cow, cmp, collections::BinaryHeap};
 
 pub trait BatchMutationExt<L>: AstNode<Language = L>
 where
@@ -636,60 +636,39 @@ where
                         )];
                     }
 
-                    // Build text range and text edit from the text mutation list
-                    // Use SyntaxNodeText instead of String to avoid allocating the entire document upfront
                     let root_text = document_root.text_with_trivia();
                     let mut text_range = TextRange::default();
-                    let mut text_edit_builder = TextEditBuilder::default();
-
-                    let mut pointer: usize = 0;
-                    for (deleted_text_range, optional_inserted_text) in text_mutation_list {
-                        if let (Ok(range_start), Ok(range_end)) = (
-                            usize::try_from(u32::from(deleted_text_range.start())),
-                            usize::try_from(u32::from(deleted_text_range.end())),
-                        ) {
-                            text_range = text_range.cover(deleted_text_range);
-                            if range_start > pointer {
-                                // Slice only the needed range instead of using full root_string
-                                let slice = root_text.slice(TextRange::new(
-                                    TextSize::from(pointer as u32),
-                                    TextSize::from(range_start as u32),
-                                ));
-                                text_edit_builder.equal(&slice.to_string());
+                    let mut builder = TextEditBuilder::default();
+                    let mut mutations = text_mutation_list.into_iter();
+                    let mut offset = TextSize::default();
+                    let text_edit = loop {
+                        let Some((range, replacement)) = mutations.next() else {
+                            if offset < root_text.len() {
+                                let suffix =
+                                    root_text.slice(TextRange::new(offset, root_text.len()));
+                                break builder.finish_with_suffix(&suffix.to_string());
                             }
+                            break builder.finish();
+                        };
 
-                            // Slice only the deleted range instead of using full root_string
-                            let old_slice = root_text.slice(deleted_text_range);
-                            let old = old_slice.to_string();
-
-                            match optional_inserted_text {
-                                None => {
-                                    text_edit_builder.with_unicode_words_diff(&old, "");
-                                }
-                                Some(element) => match element {
-                                    SyntaxElement::Node(node) => {
-                                        text_edit_builder
-                                            .with_unicode_words_diff(&old, &node.to_string());
-                                    }
-                                    SyntaxElement::Token(token) => {
-                                        text_edit_builder
-                                            .with_unicode_words_diff(&old, token.text());
-                                    }
-                                },
-                            }
-
-                            pointer = range_end;
+                        text_range = text_range.cover(range);
+                        if offset < range.start() {
+                            let unchanged = root_text.slice(TextRange::new(offset, range.start()));
+                            builder.equal(&unchanged.to_string());
                         }
-                    }
-                    let end_pos = root_text.len();
-                    if end_pos > TextSize::from(pointer as u32) {
-                        // Slice the remaining range instead of using full root_string
-                        let slice = root_text
-                            .slice(TextRange::new(TextSize::from(pointer as u32), end_pos));
-                        text_edit_builder.equal(&slice.to_string());
-                    }
 
-                    let text_edit = text_edit_builder.finish();
+                        let old = root_text.slice(range).to_string();
+                        let new = match &replacement {
+                            None => Cow::Borrowed(""),
+                            Some(SyntaxElement::Node(node)) => Cow::Owned(node.to_string()),
+                            Some(SyntaxElement::Token(token)) => Cow::Borrowed(token.text()),
+                        };
+                        offset = range.end();
+                        if mutations.len() == 0 && offset == root_text.len() {
+                            break builder.finish_with_unicode_words_diff(&old, &new);
+                        }
+                        builder.with_unicode_words_diff(&old, &new);
+                    };
 
                     Some((text_range, text_edit))
                 } else {
@@ -816,6 +795,23 @@ pub mod test {
             .detach()
             .cast::<LiteralExpression>()
             .unwrap()
+    }
+
+    #[test]
+    fn replacement_through_eof_compresses_unchanged_suffix() {
+        let old = "old\nfirst\nsecond\nthird\nlast";
+        let new = "new\nfirst\nsecond\nthird\nlast";
+        let (before, _) = tree_one(old);
+        let (after, _) = tree_one(new);
+        let mut batch = before.clone().begin();
+        batch.replace_node(find(&before, old), clone_detach(&after, new));
+
+        let (_, edit) = batch.to_text_range_and_edit().unwrap();
+        assert_eq!(edit.new_string(old), new);
+        assert_eq!(
+            edit,
+            biome_text_edit::TextEdit::from_unicode_words(old, new)
+        );
     }
 
     #[test]

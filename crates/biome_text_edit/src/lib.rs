@@ -35,7 +35,11 @@ pub struct TextEdit {
 )]
 pub enum CompressedOp {
     DiffOp(DiffOp),
-    EqualLines { line_count: NonZeroU32 },
+    /// Skips `line_count + 1` lines of input. At the end of an edit the last
+    /// line can be unterminated, so only `line_count` newlines are skipped.
+    EqualLines {
+        line_count: NonZeroU32,
+    },
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -85,9 +89,7 @@ impl TextEdit {
 
     /// Create a diff of `old` to `new`, tokenized by Unicode words
     pub fn from_unicode_words(old: &str, new: &str) -> Self {
-        let mut builder = Self::builder();
-        builder.with_unicode_words_diff(old, new);
-        builder.finish()
+        Self::builder().finish_with_unicode_words_diff(old, new)
     }
 
     /// Returns the number of [DiffOp] in this [TextEdit]
@@ -212,7 +214,17 @@ impl TextEditBuilder {
     }
 
     pub fn equal(&mut self, text: &str) {
-        match compress_equal_op(text) {
+        self.push_equal(text, false);
+    }
+
+    /// Finishes an edit with the unchanged text after the last change.
+    pub fn finish_with_suffix(mut self, suffix: &str) -> TextEdit {
+        self.push_equal(suffix, true);
+        self.finish()
+    }
+
+    fn push_equal(&mut self, text: &str, last: bool) {
+        match compress_equal_op(text, self.is_empty(), last) {
             Some((start, mid, end)) => {
                 let start = self.intern(start);
                 self.edit
@@ -223,10 +235,12 @@ impl TextEditBuilder {
                     .ops
                     .push(CompressedOp::EqualLines { line_count: mid });
 
-                let end = self.intern(end);
-                self.edit
-                    .ops
-                    .push(CompressedOp::DiffOp(DiffOp::Equal { range: end }));
+                if let Some(end) = end {
+                    let end = self.intern(end);
+                    self.edit
+                        .ops
+                        .push(CompressedOp::DiffOp(DiffOp::Equal { range: end }));
+                }
             }
             None => {
                 let range = self.intern(text);
@@ -264,16 +278,31 @@ impl TextEditBuilder {
     /// multiple text edit steps (equal, delete and insert) to represent the
     /// diff from the old string to the new string.
     pub fn with_unicode_words_diff(&mut self, old: &str, new: &str) {
+        self.push_unicode_words_diff(old, new, false);
+    }
+
+    /// Finishes an edit with a replacement that extends to the end of the file.
+    pub fn finish_with_unicode_words_diff(mut self, old: &str, new: &str) -> TextEdit {
+        self.push_unicode_words_diff(old, new, true);
+        self.finish()
+    }
+
+    fn push_unicode_words_diff(&mut self, old: &str, new: &str, last: bool) {
         let diff = TextDiff::configure()
             .newline_terminated(true)
             .diff_unicode_words(old, new);
 
         let remapper = TextDiffRemapper::from_text_diff(&diff, old, new);
 
-        for (tag, text) in diff.ops().iter().flat_map(|op| remapper.iter_slices(op)) {
+        let mut slices = diff
+            .ops()
+            .iter()
+            .flat_map(|op| remapper.iter_slices(op))
+            .peekable();
+        while let Some((tag, text)) = slices.next() {
             match tag {
                 ChangeTag::Equal => {
-                    self.equal(text);
+                    self.push_equal(text, last && slices.peek().is_none());
                 }
                 ChangeTag::Delete => {
                     self.delete(text);
@@ -286,34 +315,31 @@ impl TextEditBuilder {
     }
 }
 
-/// Number of lines to keep as [DiffOp::Equal] operations around a
-/// [CompressedOp::EqualCompressedLines] operation. This has the effect of
-/// making the compressed diff retain a few line of equal content around
-/// changes, which is useful for display as it makes it possible to print a few
-/// context lines around changes without having to keep the full original text
-/// around.
+/// Unchanged lines shown on each side of a change in a diagnostic.
 const COMPRESSED_DIFFS_CONTEXT_LINES: usize = 2;
 
-fn compress_equal_op(text: &str) -> Option<(&str, NonZeroU32, &str)> {
-    let mut iter = text.split('\n');
+fn compress_equal_op(
+    text: &str,
+    first: bool,
+    last: bool,
+) -> Option<(&str, NonZeroU32, Option<&str>)> {
+    let mut breaks = text.match_indices('\n');
+    // No earlier change needs context at the start of the file.
+    let start = if first {
+        breaks.next()?;
+        0
+    } else {
+        breaks.nth(COMPRESSED_DIFFS_CONTEXT_LINES)?.0
+    };
+    let end = if last {
+        None
+    } else {
+        let offset = breaks.nth_back(COMPRESSED_DIFFS_CONTEXT_LINES)?.0 + 1;
+        Some(&text[offset..])
+    };
 
-    let mut leading_len = COMPRESSED_DIFFS_CONTEXT_LINES;
-    for _ in 0..=COMPRESSED_DIFFS_CONTEXT_LINES {
-        leading_len += iter.next()?.len();
-    }
-
-    let mut trailing_len = COMPRESSED_DIFFS_CONTEXT_LINES;
-    for _ in 0..=COMPRESSED_DIFFS_CONTEXT_LINES {
-        trailing_len += iter.next_back()?.len();
-    }
-
-    let mid_count = iter.count();
-    let mid_count = u32::try_from(mid_count).ok()?;
-    let mid_count = NonZeroU32::new(mid_count)?;
-
-    let trailing_start = text.len().saturating_sub(trailing_len);
-
-    Some((&text[..leading_len], mid_count, &text[trailing_start..]))
+    let count = NonZeroU32::new(u32::try_from(breaks.count() + 1).ok()?)?;
+    Some((&text[..start], count, end))
 }
 
 #[cfg(test)]
@@ -331,6 +357,8 @@ start 2
 end 1
 end 2
 ",
+            false,
+            false,
         );
 
         assert_eq!(output, None);
@@ -348,6 +376,8 @@ mid 3
 end 1
 end 2
 ",
+            false,
+            false,
         );
 
         assert_eq!(
@@ -355,9 +385,29 @@ end 2
             Some((
                 "\nstart 1\nstart 2",
                 NonZeroU32::new(3).unwrap(),
-                "end 1\nend 2\n"
+                Some("end 1\nend 2\n")
             ))
         );
+    }
+
+    #[test]
+    fn unchanged_file_edges_do_not_fill_the_dictionary() {
+        let long_line = "é".repeat(32_768);
+        let prefix = format!("{long_line}\r\nextra\r\nbefore 1\r\nbefore 2\r\nleft ");
+        let suffix = format!(" right\nafter 1\nafter 2\nextra\n{long_line}");
+        let mut builder = TextEdit::builder();
+        builder.equal(&prefix);
+        builder.replace("old", "new");
+        let edit = builder.finish_with_suffix(&suffix);
+
+        let old = format!("{prefix}old{suffix}");
+        let new = format!("{prefix}new{suffix}");
+        for edit in [edit, TextEdit::from_unicode_words(&old, &new)] {
+            assert_eq!(edit.new_string(&old), new);
+            assert!(!edit.dictionary.contains('é'));
+            assert!(edit.dictionary.contains("before 1\r\nbefore 2\r\nleft "));
+            assert!(edit.dictionary.contains(" right\nafter 1\nafter 2"));
+        }
     }
 
     #[test]
