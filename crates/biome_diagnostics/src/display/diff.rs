@@ -116,10 +116,9 @@ fn process_diff_ops<'diff>(
         let op = match op {
             CompressedOp::DiffOp(op) => op,
             CompressedOp::EqualLines { line_count } => {
-                let is_first_op = op_index == 0;
+                let at_edge = op_index == 0 || op_index + 1 == diff.len();
                 for line_index in 0..=line_count.get() {
-                    // Don't increment the first line if we are the first tuple marking the beginning of the file
-                    if !(is_first_op && line_index == 0) {
+                    if !(at_edge && line_index == 0) {
                         *after_line = after_line.saturating_add(1);
                         *before_line = before_line.saturating_add(1);
                     }
@@ -848,6 +847,25 @@ mod tests {
             let buffer = String::from_utf8(buffer).unwrap();
             panic!("{buffer}");
         }
+    }
+
+    #[test]
+    fn compressed_suffix_keeps_line_numbers_and_context() {
+        let suffix = "\n2\n3\n4\n5\n6\n7\n8\n9";
+        let mut builder = TextEdit::builder();
+        builder.replace("a", "b");
+        let mut expected = MarkupBuf::default();
+        let mut full = builder.clone();
+        full.equal(suffix);
+        print_diff(&mut fmt::Formatter::new(&mut expected), &full.finish()).unwrap();
+
+        let mut actual = MarkupBuf::default();
+        print_diff(
+            &mut fmt::Formatter::new(&mut actual),
+            &builder.finish_with_suffix(suffix),
+        )
+        .unwrap();
+        assert_eq_markup(&actual, &expected);
     }
 
     #[test]

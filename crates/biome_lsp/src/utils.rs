@@ -40,7 +40,7 @@ pub(crate) fn text_edit(
         TextSize::from(0)
     };
 
-    for op in diff.iter() {
+    for (index, op) in diff.iter().enumerate() {
         match op {
             CompressedOp::DiffOp(DiffOp::Equal { range }) => {
                 offset += range.len();
@@ -73,6 +73,8 @@ pub(crate) fn text_edit(
                 });
             }
 
+            // No later edit needs an offset past the last line.
+            CompressedOp::EqualLines { .. } if index + 1 == diff.len() => break,
             CompressedOp::EqualLines { line_count } => {
                 let mut line_col = line_index
                     .line_col(offset)
@@ -513,6 +515,23 @@ mod tests {
     use tower_lsp_server::ls_types::{
         self as lsp, Position, Range, TextDocumentContentChangeEvent,
     };
+
+    #[test]
+    fn unchanged_suffix_without_final_newline() {
+        let suffix = "\nfirst\nsecond\nlast";
+        let index = LineIndex::new(&format!("a{suffix}"));
+        let mut builder = TextEdit::builder();
+        builder.replace("a", "b");
+        let diff = builder.finish_with_suffix(suffix);
+        let edits = super::text_edit(&index, diff, PositionEncoding::Utf8, None).unwrap();
+        assert_eq!(
+            edits,
+            [lsp::TextEdit::new(
+                Range::new(Position::new(0, 0), Position::new(0, 1)),
+                "b".into()
+            )]
+        );
+    }
 
     #[test]
     fn test_diff_1() {
