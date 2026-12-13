@@ -20,6 +20,8 @@ pub mod javascript;
 pub mod json;
 #[cfg(feature = "lang_md")]
 pub mod md;
+#[cfg(feature = "lang_plugin")]
+pub mod plugin;
 #[cfg(feature = "lang_yaml")]
 pub mod yaml;
 
@@ -37,6 +39,8 @@ pub use crate::javascript::JsFileSource;
 pub use crate::json::JsonFileSource;
 #[cfg(feature = "lang_md")]
 pub use crate::md::MdFileSource;
+#[cfg(feature = "lang_plugin")]
+pub use crate::plugin::PluginLanguageId;
 #[cfg(feature = "lang_yaml")]
 pub use crate::yaml::YamlFileSource;
 
@@ -67,6 +71,9 @@ pub enum DocumentFileSource {
     Markdown(MdFileSource),
     #[cfg(feature = "lang_yaml")]
     Yaml(YamlFileSource),
+    /// A language provided by a plugin.
+    #[cfg(feature = "lang_plugin")]
+    Plugin(PluginLanguageId),
     // Ignore files
     Ignore,
     #[default]
@@ -125,6 +132,13 @@ impl From<MdFileSource> for DocumentFileSource {
 impl From<YamlFileSource> for DocumentFileSource {
     fn from(value: YamlFileSource) -> Self {
         Self::Yaml(value)
+    }
+}
+
+#[cfg(feature = "lang_plugin")]
+impl From<PluginLanguageId> for DocumentFileSource {
+    fn from(value: PluginLanguageId) -> Self {
+        Self::Plugin(value)
     }
 }
 
@@ -245,7 +259,16 @@ impl DocumentFileSource {
 
     /// Returns the document file source corresponding to this file extension
     pub fn from_extension(extension: &str, experimental_full_html_support: bool) -> Self {
-        Self::try_from_extension(extension, experimental_full_html_support).unwrap_or(Self::Unknown)
+        if let Ok(file_source) = Self::try_from_extension(extension, experimental_full_html_support)
+        {
+            return file_source;
+        }
+        // Built-in languages win over plugin languages.
+        #[cfg(feature = "lang_plugin")]
+        if let Some(id) = plugin::claimant_of_extension(extension) {
+            return id.into();
+        }
+        Self::Unknown
     }
 
     #[instrument(level = "debug", fields(result))]
@@ -286,6 +309,11 @@ impl DocumentFileSource {
         if let Ok(file_source) = YamlFileSource::try_from_language_id(language_id) {
             return Ok(file_source.into());
         }
+        // The language id of a plugin language is its key.
+        #[cfg(feature = "lang_plugin")]
+        if let Some(id) = PluginLanguageId::from_key(language_id) {
+            return Ok(id.into());
+        }
         Err(FileSourceError::UnknownLanguageId)
     }
 
@@ -319,23 +347,42 @@ impl DocumentFileSource {
         // TODO: This should be extracted to a dedicated function, maybe in biome_fs
         // because the same logic is also used in JsFileSource::try_from
         // and we may support more and more extensions with more than one dots.
-        let extension = &match filename {
+        let extension = match filename {
             // Ignore files are extensionless files, so they need to be handled in particular way
             Some(filename) if filename == GIT_IGNORE_FILE_NAME || filename == IGNORE_FILE_NAME => {
                 return Ok(Self::Ignore);
             }
-            Some(filename) if filename.ends_with(".d.ts") => Cow::Borrowed("d.ts"),
-            Some(filename) if filename.ends_with(".d.mts") => Cow::Borrowed("d.mts"),
-            Some(filename) if filename.ends_with(".d.cts") => Cow::Borrowed("d.cts"),
+            Some(filename) if filename.ends_with(".d.ts") => Some(Cow::Borrowed("d.ts")),
+            Some(filename) if filename.ends_with(".d.mts") => Some(Cow::Borrowed("d.mts")),
+            Some(filename) if filename.ends_with(".d.cts") => Some(Cow::Borrowed("d.cts")),
             _ => path
                 .extension()
                 // We assume the file extensions are case-insensitive.
                 // Thus, we normalize the extension to lowercase.
-                .map(|ext| ext.to_ascii_lowercase_cow())
-                .ok_or(FileSourceError::MissingFileExtension)?,
+                .map(|ext| ext.to_ascii_lowercase_cow()),
         };
 
-        Self::try_from_extension(extension.as_ref(), experimental_full_html_support)
+        if let Some(extension) = extension.as_deref()
+            && let Ok(file_source) =
+                Self::try_from_extension(extension, experimental_full_html_support)
+        {
+            return Ok(file_source);
+        }
+        // Built-in languages win over plugin languages, and a plugin's exact
+        // file name wins over a plugin's extension.
+        #[cfg(feature = "lang_plugin")]
+        {
+            if let Some(id) = path.file_name().and_then(plugin::claimant_of_file_name) {
+                return Ok(id.into());
+            }
+            if let Some(id) = extension.as_deref().and_then(plugin::claimant_of_extension) {
+                return Ok(id.into());
+            }
+        }
+        match extension {
+            Some(_) => Err(FileSourceError::UnknownExtension),
+            None => Err(FileSourceError::MissingFileExtension),
+        }
     }
 
     /// Returns the document file source corresponding to the file path
@@ -473,6 +520,8 @@ impl DocumentFileSource {
             Self::Json(_) => true,
             #[cfg(feature = "lang_html")]
             Self::Html(_) => true,
+            #[cfg(feature = "lang_plugin")]
+            Self::Plugin(_) => true,
             Self::Ignore => false,
             Self::Unknown => false,
         }
@@ -502,6 +551,8 @@ impl DocumentFileSource {
             Self::Json(_) => true,
             #[cfg(feature = "lang_html")]
             Self::Html(_) => true,
+            #[cfg(feature = "lang_plugin")]
+            Self::Plugin(_) => true,
             Self::Ignore => true,
             Self::Unknown => false,
         }
@@ -533,12 +584,15 @@ impl DocumentFileSource {
             #[cfg(feature = "lang_json")]
             Self::Json(_) => false,
             Self::Ignore | Self::Unknown => false,
+            #[cfg(feature = "lang_plugin")]
+            Self::Plugin(_) => false,
         }
     }
 
     /// Returns a possible file extension for this source without a leading dot.
     ///
-    /// Returns an empty string for [`Self::Ignore`] and [`Self::Unknown`].
+    /// Returns an empty string for [`Self::Ignore`] and [`Self::Unknown`], and for a
+    /// plugin language, whose extensions are only known at run time.
     ///
     /// ## Warning
     ///
@@ -561,6 +615,8 @@ impl DocumentFileSource {
             Self::Markdown(markdown) => markdown.file_extension(),
             #[cfg(feature = "lang_yaml")]
             Self::Yaml(yaml) => yaml.file_extension(),
+            #[cfg(feature = "lang_plugin")]
+            Self::Plugin(_) => "",
             Self::Ignore | Self::Unknown => "",
         }
     }
@@ -604,6 +660,11 @@ impl std::fmt::Display for DocumentFileSource {
             Self::Markdown(_) => write!(fmt, "Markdown"),
             #[cfg(feature = "lang_yaml")]
             Self::Yaml(_) => write!(fmt, "YAML"),
+            #[cfg(feature = "lang_plugin")]
+            Self::Plugin(id) => match id.entry() {
+                Some(entry) => write!(fmt, "{}", entry.display_name),
+                None => write!(fmt, "{id}"),
+            },
             Self::Ignore => write!(fmt, "Ignore"),
             Self::Unknown => write!(fmt, "Unknown"),
         }

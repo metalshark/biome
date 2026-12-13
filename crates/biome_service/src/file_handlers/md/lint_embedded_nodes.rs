@@ -77,6 +77,8 @@ pub(super) fn snippet_analyzers<'a>(
                 &biome_markdown_analyze::METADATA,
                 md::lint_with_inspector,
             ),
+            #[cfg(feature = "language_plugin")]
+            DocumentFileSource::Plugin(_) => continue,
             DocumentFileSource::Grit(_)
             | DocumentFileSource::Ignore
             | DocumentFileSource::Unknown => continue,

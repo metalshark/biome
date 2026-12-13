@@ -321,6 +321,8 @@ fn parse_code(
         DocumentFileSource::Yaml(_) => {
             parse_yaml_with_offset_and_cache(code, offset, context.cache).into()
         }
+        #[cfg(feature = "language_plugin")]
+        DocumentFileSource::Plugin(_) => return None,
         DocumentFileSource::Ignore | DocumentFileSource::Unknown => return None,
     };
 

@@ -300,6 +300,8 @@ fn format_snippet(
                 .with_trailing_newline(trailing_newline);
             format_with_language(path, settings, parse, GritFormatLanguage::new(options))
         }
+        #[cfg(feature = "language_plugin")]
+        DocumentFileSource::Plugin(_) => None,
         DocumentFileSource::Ignore | DocumentFileSource::Unknown => None,
     }
 }

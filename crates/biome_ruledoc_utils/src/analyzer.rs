@@ -350,7 +350,8 @@ pub fn analyze_rule_code(analyzer: RuleCodeAnalyzer) -> Result<()> {
                 propagate_break(result)?;
             }
         }
-        DocumentFileSource::Unknown | DocumentFileSource::Ignore => {}
+        // Unknown sources, ignore files and plugin languages have no built-in rules.
+        _ => {}
     }
 
     Ok(())

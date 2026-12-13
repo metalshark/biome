@@ -24,6 +24,9 @@ lang_md      = []
 # MDX is still in development and stays out of release builds until this
 # feature is removed.
 lang_mdx     = ["lang_md"]
+# Languages provided by plugins at run time. Like MDX, it is not part of
+# `all` and stays out of release builds until it is promoted.
+lang_plugin  = []
 lang_yaml    = []
 # Insert here only languages that are **exposed to the user** or enabled via feature flags
 schema       = ["dep:schemars", "lang_css", "lang_graphql", "lang_grit", "lang_html", "lang_js", "lang_json"]

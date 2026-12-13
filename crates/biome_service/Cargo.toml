@@ -16,11 +16,11 @@ development = ["biome_service"]
 
 [features]
 # To parse snippets and embeds inside HTML files
-html_embeds    = ["dep:biome_embeds", "lang_css", "lang_html", "lang_js", "lang_json"]
+html_embeds     = ["dep:biome_embeds", "lang_css", "lang_html", "lang_js", "lang_json"]
 # JavaScript embeds
-js_embeds      = ["lang_css", "lang_graphql", "lang_js"]
-js_plugin      = ["biome_plugin_loader/js_plugin", "plugins"]
-lang_css       = [
+js_embeds       = ["lang_css", "lang_graphql", "lang_js"]
+js_plugin       = ["biome_plugin_loader/js_plugin", "plugins"]
+lang_css        = [
   "dep:biome_css_analyze",
   "dep:biome_css_formatter",
   "dep:biome_css_parser",
@@ -29,7 +29,7 @@ lang_css       = [
   "biome_configuration/lang_css",
   "biome_languages/lang_css"
 ]
-lang_graphql   = [
+lang_graphql    = [
   "dep:biome_graphql_analyze",
   "dep:biome_graphql_formatter",
   "dep:biome_graphql_parser",
@@ -37,14 +37,14 @@ lang_graphql   = [
   "biome_configuration/lang_graphql",
   "biome_languages/lang_graphql"
 ]
-lang_grit      = [
+lang_grit       = [
   "dep:biome_grit_formatter",
   "dep:biome_grit_parser",
   "dep:biome_grit_patterns",
   "dep:biome_grit_syntax",
   "biome_languages/lang_grit",
 ]
-lang_html      = [
+lang_html       = [
   "dep:biome_html_analyze",
   "dep:biome_html_factory",
   "dep:biome_html_formatter",
@@ -53,7 +53,7 @@ lang_html      = [
   "biome_configuration/lang_html",
   "biome_languages/lang_html"
 ]
-lang_js        = [
+lang_js         = [
   "dep:biome_js_analyze",
   "dep:biome_js_control_flow",
   "dep:biome_js_factory",
@@ -64,11 +64,11 @@ lang_js        = [
   "biome_configuration/lang_js",
   "biome_languages/lang_js",
 ]
-lang_json      = [
+lang_json       = [
   "biome_configuration/lang_json",
   "biome_languages/lang_json",
 ]
-lang_md        = [
+lang_md         = [
   "dep:biome_markdown_analyze",
   "dep:biome_markdown_formatter",
   "dep:biome_markdown_parser",
@@ -78,9 +78,9 @@ lang_md        = [
 ]
 # MDX is still in development: it isn't part of `stable`, and the feature is
 # removed once MDX ships.
-lang_mdx       = ["biome_languages/lang_mdx", "biome_markdown_parser/lang_mdx", "md_embeds"]
-lang_scss      = ["biome_css_syntax/scss"]
-lang_yaml      = [
+lang_mdx        = ["biome_languages/lang_mdx", "biome_markdown_parser/lang_mdx", "md_embeds"]
+lang_scss       = ["biome_css_syntax/scss"]
+lang_yaml       = [
   "dep:biome_yaml_analyze",
   "dep:biome_yaml_formatter",
   "dep:biome_yaml_parser",
@@ -88,11 +88,14 @@ lang_yaml      = [
   "biome_configuration/lang_yaml",
   "biome_languages/lang_yaml"
 ]
-md_embeds      = ["lang_css", "lang_graphql", "lang_grit", "lang_html", "lang_js", "lang_json", "lang_md", "lang_yaml"]
+# Language plugins are still in development: like MDX, the feature isn't part
+# of `stable`.
+language_plugin = ["biome_languages/lang_plugin"]
+md_embeds       = ["lang_css", "lang_graphql", "lang_grit", "lang_html", "lang_js", "lang_json", "lang_md", "lang_yaml"]
 # TODO does it need lang_js, lang_html and lang_css? To verify
-module_graph   = ["dep:biome_frameworks", "dep:biome_module_graph"]
-plugins        = ["dep:biome_plugin_loader", "biome_configuration/plugins", "lang_grit"]
-schema         = [
+module_graph    = ["dep:biome_frameworks", "dep:biome_module_graph"]
+plugins         = ["dep:biome_plugin_loader", "biome_configuration/plugins", "lang_grit"]
+schema          = [
   "dep:schemars",
   "biome_configuration/schema",
   "biome_css_syntax/schema",
@@ -126,7 +129,7 @@ schema         = [
   "type_inference"
 ]
 # Features that are shipped by CLI, LSP and WASM
-stable         = [
+stable          = [
   "html_embeds",
   "js_embeds",
   "js_plugin",
@@ -140,9 +143,9 @@ stable         = [
   "plugins",
   "type_inference"
 ]
-testing        = []
+testing         = []
 # TODO does it needs lang_js ? to verify
-type_inference = ["dep:biome_js_type_info", "lang_js", "module_graph"]
+type_inference  = ["dep:biome_js_type_info", "lang_js", "module_graph"]
 
 [[bench]]
 harness           = false
