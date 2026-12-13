@@ -2012,9 +2012,9 @@ impl WorkspaceServerWithDb<'_> {
                 query_context,
             );
             let LintResults {
-                diagnostics,
+                mut diagnostics,
                 errors,
-                skipped_diagnostics,
+                mut skipped_diagnostics,
                 warnings,
                 infos,
             } = lint(LintParams {
@@ -2041,6 +2041,16 @@ impl WorkspaceServerWithDb<'_> {
                 diagnostic_level,
                 enforce_assist,
             });
+            // Embedded languages each apply the limit independently.
+            if let Some(limit) = max_diagnostics
+                && diagnostics.len() > limit as usize
+            {
+                skipped_diagnostics += diagnostics
+                    .extract_if(limit as usize.., |diagnostic| {
+                        !diagnostic.tags().is_internal()
+                    })
+                    .count() as u32;
+            }
             (diagnostics, errors, warnings, infos, skipped_diagnostics)
         } else {
             let mut diagnostics: Vec<_> = state

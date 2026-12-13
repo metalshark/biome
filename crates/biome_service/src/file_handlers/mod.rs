@@ -803,7 +803,7 @@ impl SnippetAnalyzer<Never> for LintSnippetAnalyzer<'_> {
 }
 
 pub(crate) struct ProcessLint<'a> {
-    diagnostic_count: u32,
+    skipped_diagnostics: u32,
     errors: usize,
     warnings: usize,
     infos: usize,
@@ -812,7 +812,7 @@ pub(crate) struct ProcessLint<'a> {
     rules: Option<Cow<'a, Rules>>,
     pull_code_actions: bool,
     diagnostic_offset: Option<TextSize>,
-    max_diagnostics: Option<u32>,
+    max_diagnostics: usize,
     diagnostic_level: Severity,
     enforce_assist: bool,
 }
@@ -820,7 +820,7 @@ pub(crate) struct ProcessLint<'a> {
 impl<'a> ProcessLint<'a> {
     pub(crate) fn new(params: &'a LintParams<'_>) -> Self {
         Self {
-            diagnostic_count: params.parsed_source.diagnostics(&params.workspace_db).len() as u32,
+            skipped_diagnostics: 0,
             errors: Default::default(),
             warnings: Default::default(),
             infos: Default::default(),
@@ -835,7 +835,10 @@ impl<'a> ProcessLint<'a> {
             rules: params.settings.linter_rules(),
             pull_code_actions: params.pull_code_actions,
             diagnostic_offset: params.parsed_source.diagnostic_offset(),
-            max_diagnostics: params.max_diagnostics,
+            max_diagnostics: params.max_diagnostics.map_or(usize::MAX, |limit| {
+                (limit as usize)
+                    .saturating_sub(params.parsed_source.diagnostics(&params.workspace_db).len())
+            }),
             diagnostic_level: params.diagnostic_level,
             enforce_assist: params.enforce_assist,
         }
@@ -887,11 +890,7 @@ impl<'a> ProcessLint<'a> {
                 Severity::Hint => {}
             }
 
-            if is_internal
-                || self
-                    .max_diagnostics
-                    .is_none_or(|max_diagnostics| self.diagnostic_count <= max_diagnostics)
-            {
+            if is_internal || self.diagnostics.len() < self.max_diagnostics {
                 if self.pull_code_actions {
                     for action in signal.actions(ActionFilter::rule_fix()) {
                         diagnostic = diagnostic.add_code_suggestion(action.into());
@@ -905,8 +904,9 @@ impl<'a> ProcessLint<'a> {
 
                 self.diagnostics
                     .push(biome_diagnostics::serde::Diagnostic::new(error));
+            } else {
+                self.skipped_diagnostics += 1;
             }
-            self.diagnostic_count += 1;
         }
 
         ControlFlow::<Never>::Continue(())
@@ -949,13 +949,9 @@ impl<'a> ProcessLint<'a> {
                 })
                 .collect::<Vec<_>>(),
         );
-        let skipped_diagnostics = self
-            .diagnostic_count
-            .saturating_sub(diagnostics.len() as u32);
-
         LintResults {
             errors: parse_errors + self.errors + analyzer_errors,
-            skipped_diagnostics,
+            skipped_diagnostics: self.skipped_diagnostics,
             diagnostics,
             infos: parse_infos + self.infos + analyzer_infos,
             warnings: parse_warnings + self.warnings + analyzer_warnings,
