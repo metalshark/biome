@@ -434,6 +434,7 @@ fn debug_syntax_tree(
     _biome_path: &BiomePath,
     parse: AnalyzedSource,
     workspace_db: WorkspaceDb,
+    _settings: &crate::settings::Settings,
 ) -> GetSyntaxTreeResult {
     let syntax: GraphqlSyntaxNode = parse.syntax(&workspace_db);
     let tree: GraphqlRoot = parse.tree(&workspace_db);

@@ -140,7 +140,12 @@ impl TestGuest {
             ));
         }
 
-        let lint = if self.lint {
+        let lint = if layout.iter().any(|(name, ..)| *name == "syntax") {
+            r#"
+  (func (export "biome_plugin_version_1"))
+  (func (export "get_syntax_diagnostics") (result i32) (call $static_syntax))
+"#
+        } else if self.lint {
             r#"
   (func (export "biome_plugin_version_1"))
   (func (export "get_lint_info") (result i32) (call $static_lint_info))

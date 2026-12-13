@@ -4301,7 +4301,12 @@ impl Workspace for WorkspaceServerWithDb<'_> {
 
         // The feature name here can be any feature, in theory
         let parse = self.get_parse_for_project(params.project_key, &path)?;
-        let printed = debug_syntax_tree(&path, parse.into(), self.get_db().into_untracked_db());
+        let printed = debug_syntax_tree(
+            &path,
+            parse.into(),
+            self.get_db().into_untracked_db(),
+            &settings,
+        );
 
         Ok(printed)
     }

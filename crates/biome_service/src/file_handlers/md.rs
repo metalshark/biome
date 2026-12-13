@@ -511,6 +511,7 @@ fn debug_syntax_tree(
     _biome_path: &BiomePath,
     parse: AnalyzedSource,
     workspace_db: WorkspaceDb,
+    _settings: &crate::settings::Settings,
 ) -> GetSyntaxTreeResult {
     let syntax: MarkdownSyntaxNode = parse.syntax(&workspace_db);
     let tree: MdRoot = parse.tree(&workspace_db);

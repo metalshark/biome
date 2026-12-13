@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use biome_configuration::bool::Bool;
-use biome_console::markup;
+use biome_console::{MarkupBuf, markup};
 use biome_diagnostics::Severity;
 use biome_formatter::rowan::Printed;
 use biome_formatter::{IndentStyle, LineEnding};
@@ -22,17 +22,19 @@ use biome_fs::BiomePath;
 use biome_languages::plugin::{LanguageKey, PluginLanguageEntry};
 use biome_parser::AnyParse;
 use biome_parser::NodeParse;
+use biome_parser::db::AnalyzedSource;
+use biome_parser::diagnostic::ParseDiagnostic;
 use biome_plugin_host::syntax::PluginRoot;
 use biome_plugin_host::{
-    CallError, ConfiguredPlugin, FormatOutcome, GlobalConfig, LanguageRuntime, LoadedPlugin,
-    NewLineKind, PluginConfig,
+    CallError, ConfiguredPlugin, DebugKind, FormatOutcome, GlobalConfig, LanguageRuntime,
+    LoadedPlugin, NewLineKind, PluginConfig,
 };
 use biome_plugin_loader::{
     OptionIssue, PluginDiagnostic, PluginLanguageSwitches, PluginToolSwitch, read_language_plugin,
 };
-use biome_plugin_types::{GlobalKey, LanguageInfo};
+use biome_plugin_types::{ByteRange, GlobalKey, LanguageInfo, Span, SpanStyle};
 use biome_resolver::FsWithResolverProxy;
-use biome_rowan::{AstNode, NodeCache, SendNode};
+use biome_rowan::{AstNode, NodeCache, SendNode, TextRange, TextSize};
 use biome_string_case::StrLikeExtension;
 use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::{Map, Value};
@@ -40,7 +42,7 @@ use serde_json::{Map, Value};
 use super::{
     AnalyzerCapabilities, Capabilities, DebugCapabilities, DocumentFileSource, EditorCapabilities,
     EnabledForPath, ExtensionHandler, FormatterCapabilities, ParseResult, ParsedOrigin,
-    ParserCapabilities, SearchCapabilities,
+    ParserCapabilities, SearchCapabilities, format_on_type_noop,
 };
 use crate::WorkspaceError;
 use crate::db::WorkspaceDb;
@@ -48,6 +50,7 @@ use crate::diagnostics::LanguagePluginError;
 use crate::settings::{
     FormatSettings, OverrideSettingPattern, Settings, SettingsWithEditor, check_feature_activity,
 };
+use crate::workspace::GetSyntaxTreeResult;
 
 /// The language plugins loaded for one set of settings.
 #[derive(Clone, Debug, Default)]
@@ -578,9 +581,9 @@ impl ExtensionHandler for PluginFileHandler {
                 parse_embedded_nodes: None,
             },
             debug: DebugCapabilities {
-                debug_syntax_tree: None,
+                debug_syntax_tree: Some(debug_syntax_tree),
                 debug_control_flow: None,
-                debug_formatter_ir: None,
+                debug_formatter_ir: Some(debug_formatter_ir),
                 debug_type_info: None,
                 debug_registered_types: None,
                 debug_semantic_model: None,
@@ -595,8 +598,8 @@ impl ExtensionHandler for PluginFileHandler {
             },
             formatter: FormatterCapabilities {
                 format: Some(format),
-                format_range: None,
-                format_on_type: None,
+                format_range: Some(format_range),
+                format_on_type: Some(format_on_type),
                 format_embedded: None,
             },
             search: SearchCapabilities { search: None },
@@ -648,15 +651,49 @@ fn formatter_enabled(path: &Utf8Path, settings: &SettingsWithEditor) -> bool {
     plugin_for_path(settings, path).is_some_and(|plugin| formatter_on(settings, path, Some(plugin)))
 }
 
+/// Builds the stand-in tree. A plugin with the lint extension also reports
+/// its syntax errors here, so they block formatting as Biome's own parse
+/// errors do.
 fn parse(
-    _path: &BiomePath,
+    path: &BiomePath,
     file_source: DocumentFileSource,
     text: &str,
-    _settings: &SettingsWithEditor,
+    settings: &SettingsWithEditor,
     _cache: &mut NodeCache,
 ) -> ParseResult {
+    let mut diagnostics = Vec::new();
+    if let Some(plugin) = plugin_for(settings.as_ref(), &file_source, path.as_path())
+        && {
+            let capabilities = plugin.plugin.plugin().shape().capabilities;
+            capabilities.lint || capabilities.syntax_diagnostics
+        }
+    {
+        match plugin
+            .plugin
+            .syntax_diagnostics(&guest_path(settings.as_ref(), path.as_path()), text)
+        {
+            Ok(analysis) => {
+                for diagnostic in analysis
+                    .diagnostics
+                    .iter()
+                    .filter(|diagnostic| severity(diagnostic.severity) >= Severity::Error)
+                {
+                    let span = diagnostic
+                        .range
+                        .map_or_else(|| TextRange::empty(TextSize::from(0)), text_range);
+                    diagnostics.push(ParseDiagnostic::new(markup_of(&diagnostic.message), span));
+                }
+            }
+            Err(error) => {
+                diagnostics.push(ParseDiagnostic::new(
+                    plugin.error(error).to_string(),
+                    TextRange::empty(TextSize::from(0)),
+                ));
+            }
+        }
+    }
     ParseResult {
-        any_parse: AnyParse::from(NodeParse::new(send_root(text), Vec::new())),
+        any_parse: AnyParse::from(NodeParse::new(send_root(text), diagnostics)),
         language: Some(file_source),
     }
 }
@@ -708,6 +745,123 @@ fn format_text(
         FormatOutcome::Unchanged => text,
         FormatOutcome::Changed(formatted) => formatted,
     })
+}
+
+fn format_range(
+    path: &BiomePath,
+    source: &DocumentFileSource,
+    parse: AnalyzedSource,
+    settings: &SettingsWithEditor,
+    range: TextRange,
+    workspace_db: WorkspaceDb,
+) -> Result<Printed, WorkspaceError> {
+    let plugin = plugin_for(settings.as_ref(), source, path.as_path())
+        .ok_or_else(|| missing_plugin(source, path))?;
+    let text = parse.tree::<PluginRoot>(&workspace_db).text();
+    if !plugin.plugin.plugin().supports_range_formatting()
+        || range == TextRange::up_to(TextSize::of(text.as_str()))
+    {
+        // A plugin that can't format a range formats the whole file, as
+        // `format` does.
+        return format_text(plugin, settings.as_ref(), path.as_path(), text).map(printed);
+    }
+    let outcome = plugin
+        .plugin
+        .format_with_overrides(
+            &guest_path(settings.as_ref(), path.as_path()),
+            &text,
+            Some((u32::from(range.start()), u32::from(range.end()))),
+            &override_config(plugin, settings.as_ref(), path.as_path()),
+        )
+        .map_err(|error| plugin.error(error))?;
+    Ok(printed(match outcome {
+        FormatOutcome::Unchanged => text,
+        FormatOutcome::Changed(formatted) => formatted,
+    }))
+}
+
+fn format_on_type(
+    _path: &BiomePath,
+    _source: &DocumentFileSource,
+    _parse: AnalyzedSource,
+    _settings: &SettingsWithEditor,
+    offset: TextSize,
+    _workspace_db: WorkspaceDb,
+) -> Result<Printed, WorkspaceError> {
+    Ok(format_on_type_noop(offset))
+}
+
+/// Prints the plugin's own tree when it has one. A plugin without
+/// `debug_tree` gets the host's stand-in tree.
+fn debug_syntax_tree(
+    path: &BiomePath,
+    parse: AnalyzedSource,
+    workspace_db: WorkspaceDb,
+    settings: &Settings,
+) -> GetSyntaxTreeResult {
+    let root: PluginRoot = parse.tree(&workspace_db);
+    let plugin = plugin_for_path(settings, path.as_path())
+        .filter(|plugin| plugin.plugin.plugin().shape().capabilities.debug_tree);
+    match plugin {
+        Some(plugin) => {
+            let tree = plugin
+                .plugin
+                .debug(
+                    DebugKind::Tree,
+                    &guest_path(settings, path.as_path()),
+                    &root.text(),
+                )
+                .unwrap_or_else(|error| plugin.error(error).to_string());
+            GetSyntaxTreeResult {
+                cst: tree.clone(),
+                ast: tree,
+            }
+        }
+        None => GetSyntaxTreeResult {
+            cst: format!("{:#?}", root.syntax()),
+            ast: format!("{root:#?}"),
+        },
+    }
+}
+
+fn debug_formatter_ir(
+    path: &BiomePath,
+    source: &DocumentFileSource,
+    parse: AnalyzedSource,
+    settings: &SettingsWithEditor,
+    workspace_db: WorkspaceDb,
+) -> Result<String, WorkspaceError> {
+    let plugin = plugin_for(settings.as_ref(), source, path.as_path())
+        .ok_or_else(|| missing_plugin(source, path))?;
+    let text = parse.tree::<PluginRoot>(&workspace_db).text();
+    plugin
+        .plugin
+        .debug(
+            DebugKind::FormatterIr,
+            &guest_path(settings.as_ref(), path.as_path()),
+            &text,
+        )
+        .map_err(|error| plugin.error(error))
+}
+
+fn text_range(range: ByteRange) -> TextRange {
+    TextRange::new(TextSize::from(range.start()), TextSize::from(range.end()))
+}
+
+/// Converts a guest message to markup. Code is emphasised, as Biome's own
+/// diagnostics emphasise source terms.
+fn markup_of(spans: &[Span]) -> MarkupBuf {
+    let mut markup = MarkupBuf::default();
+    for span in spans {
+        let text = span.text.as_str();
+        match span.style {
+            SpanStyle::Plain => markup.extend_with(markup! { {text} }),
+            SpanStyle::Code | SpanStyle::Emphasis => {
+                markup.extend_with(markup! { <Emphasis>{text}</Emphasis> })
+            }
+        }
+    }
+    markup
 }
 
 fn severity(severity: biome_plugin_types::Severity) -> Severity {

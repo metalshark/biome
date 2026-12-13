@@ -507,6 +507,7 @@ fn debug_syntax_tree(
     _biome_path: &BiomePath,
     parse: AnalyzedSource,
     workspace_db: WorkspaceDb,
+    _settings: &crate::settings::Settings,
 ) -> GetSyntaxTreeResult {
     let syntax: JsonSyntaxNode = parse.syntax(&workspace_db);
     let tree: JsonRoot = parse.tree(&workspace_db);

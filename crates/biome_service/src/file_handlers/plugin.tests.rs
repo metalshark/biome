@@ -1,3 +1,4 @@
+use biome_analyze::RuleCategories;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -6,7 +7,7 @@ use std::str::FromStr;
 use biome_configuration::{
     Configuration, OverrideFormatterConfiguration, OverrideGlobs, OverridePattern, Overrides,
 };
-use biome_diagnostics::Diagnostic;
+use biome_diagnostics::{Diagnostic, Severity};
 use biome_fs::{BiomePath, MemoryFileSystem};
 use biome_languages::PluginLanguageId;
 use biome_plugin_host::testing::TestGuest;
@@ -23,8 +24,9 @@ use crate::Workspace;
 use crate::projects::ProjectKey;
 use crate::settings::ModuleGraphResolutionKind;
 use crate::workspace::{
-    FeaturesBuilder, FileContent, FormatFileParams, IgnoreKind, OpenFileParams, OpenProjectParams,
-    OpenProjectResult, SupportsFeatureParams, UpdateSettingsParams, server,
+    FeaturesBuilder, FileContent, FormatFileParams, GetSyntaxTreeParams, IgnoreKind,
+    OpenFileParams, OpenProjectParams, OpenProjectResult, PullDiagnosticsParams,
+    PullDiagnosticsResult, SupportsFeatureParams, UpdateSettingsParams, server,
 };
 
 /// Gives each test its own extension, because the language registry is
@@ -142,6 +144,34 @@ fn entry() -> PluginWithOptions {
 }
 
 impl Project {
+    fn diagnostics(&self, path: &str) -> Vec<biome_diagnostics::serde::Diagnostic> {
+        self.pull(path, None, Severity::Hint, false).diagnostics
+    }
+
+    fn pull(
+        &self,
+        path: &str,
+        max_diagnostics: Option<u32>,
+        diagnostic_level: Severity,
+        enforce_assist: bool,
+    ) -> PullDiagnosticsResult {
+        self.workspace
+            .pull_diagnostics(PullDiagnosticsParams {
+                project_key: self.project_key,
+                path: BiomePath::new(path),
+                categories: RuleCategories::default(),
+                only: Vec::new(),
+                skip: Vec::new(),
+                enabled_rules: Vec::new(),
+                include_code_fix: false,
+                inline_config: None,
+                max_diagnostics,
+                diagnostic_level,
+                enforce_assist,
+            })
+            .unwrap()
+    }
+
     fn open(&self, path: &str) {
         self.workspace
             .open_file(OpenFileParams {
@@ -262,6 +292,25 @@ fn a_wrong_checksum_fails_the_settings_update() {
         },
     );
     assert!(result.is_err());
+}
+
+#[test]
+fn syntax_tree_comes_from_the_plugin() {
+    let project = project(
+        &lint_guest("svctree"),
+        &[("/project/a.svctree", "abc\n")],
+        entry(),
+    )
+    .unwrap();
+    project.open("/project/a.svctree");
+    let tree = project
+        .workspace
+        .get_syntax_tree(GetSyntaxTreeParams {
+            project_key: project.project_key,
+            path: BiomePath::new("/project/a.svctree"),
+        })
+        .unwrap();
+    assert_eq!(tree.cst, "Root@0..1");
 }
 
 #[test]
@@ -654,6 +703,16 @@ fn paths_are_relative_to_the_configuration_directory() {
     .unwrap();
     project.open("/project/src/a.svcpath");
     assert_eq!(echo(&project, "/project/src/a.svcpath")[0], "src/a.svcpath");
+    let formatted = project
+        .workspace
+        .format_range(crate::workspace::FormatRangeParams {
+            project_key: project.project_key,
+            path: BiomePath::new("/project/src/a.svcpath"),
+            range: biome_rowan::TextRange::new(0.into(), 1.into()),
+            inline_config: None,
+        })
+        .unwrap();
+    assert_eq!(formatted.as_code().lines().next(), Some("src/a.svcpath"));
 }
 
 /// The formatter settings of the overrides that include a file reach the
@@ -780,4 +839,22 @@ fn rejected_duplicate_plugin_does_not_register_its_other_languages() {
 fn additive_plugins_do_not_claim_a_language() {
     let guest = additive_guest("svcadd", "svcadd", "suffix");
     assert!(project(&guest, &[], entry()).is_err());
+}
+
+#[test]
+fn syntax_diagnostics_do_not_require_lint_rules() {
+    let mut guest = keyed_guest("svcPlain", "svcplain");
+    let error = GuestDiagnostic::new(
+        GuestSeverity::Error,
+        vec![GuestSpan::plain("Invalid syntax")],
+    )
+    .with_category("parse");
+    guest.add(
+        "syntax",
+        &serde_json::to_vec(&Analysis::new().with_diagnostics(vec![error])).unwrap(),
+    );
+    let path = "/project/a.svcplain";
+    let project = project(&guest, &[(path, "abc")], entry()).unwrap();
+    project.open(path);
+    assert_eq!(project.diagnostics(path).len(), 1);
 }

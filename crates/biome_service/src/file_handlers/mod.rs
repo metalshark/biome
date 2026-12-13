@@ -573,7 +573,8 @@ pub struct ParserCapabilities {
     pub(crate) parse_embedded_nodes: Option<ParseEmbeddedNodes>,
 }
 
-type DebugSyntaxTree = fn(&BiomePath, AnalyzedSource, WorkspaceDb) -> GetSyntaxTreeResult;
+type DebugSyntaxTree =
+    fn(&BiomePath, AnalyzedSource, WorkspaceDb, &crate::settings::Settings) -> GetSyntaxTreeResult;
 type DebugControlFlow = fn(AnalyzedSource, TextSize, WorkspaceDb) -> String;
 type DebugFormatterIR = fn(
     &BiomePath,
