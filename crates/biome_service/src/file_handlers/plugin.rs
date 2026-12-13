@@ -64,8 +64,8 @@ pub struct LanguagePlugins {
     pub(crate) inline_formatter: bool,
 }
 
-#[cfg(feature = "lang_js")]
-fn is_component_path(path: &Utf8Path) -> bool {
+#[cfg(any(feature = "lang_js", feature = "lang_html"))]
+pub(crate) fn is_component_path(path: &Utf8Path) -> bool {
     #[cfg(feature = "lang_html")]
     return biome_languages::HtmlFileSource::try_from(path)
         .is_ok_and(|source| source.supports_components());
@@ -83,6 +83,13 @@ fn is_script_only_component(path: &Utf8Path, source: DocumentFileSource) -> bool
 }
 
 impl LanguagePlugins {
+    #[cfg(feature = "lang_html")]
+    pub(crate) fn formats_component(&self, settings: &Settings, path: &Utf8Path) -> bool {
+        !self.languages.is_empty()
+            && is_component_path(path)
+            && self.formatter_for(settings, path).is_some()
+    }
+
     fn formatter_for(&self, settings: &Settings, path: &Utf8Path) -> Option<&LanguagePlugin> {
         let name = path.file_name()?;
         let extension = path.extension();

@@ -113,7 +113,7 @@ impl ParseDb for WorkspaceDb {
             use biome_languages::HtmlFileSource;
             let kind = js.as_embedding_kind();
             if (kind.is_vue() || kind.is_astro() || kind.is_svelte_component())
-                && effective_settings.experimental_full_html_support_enabled()
+                && effective_settings.full_html_support_for_path(path.as_path())
             {
                 if kind.is_vue() {
                     HtmlFileSource::vue().into()

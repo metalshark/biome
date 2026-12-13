@@ -493,3 +493,26 @@ fn format_write_checks_new_syntax_errors_in_clean_javascript() {
         result,
     );
 }
+
+#[test]
+fn format_write_checks_new_syntax_errors_in_component_scripts() {
+    let fs = setup_with_config(
+        "format_write_checks_new_syntax_errors_in_component_scripts",
+        r#"{ "plugins": ["./component.wasm"] }"#,
+        &[(
+            "component.wasm",
+            suffix_guest("clivuebreak", &["vue"], false, "<script>const =</script>\n"),
+        )],
+        &[("a.vue", "<template>Hello</template>\n")],
+    );
+    let mut console = BufferConsole::default();
+    let result = run(&fs, &mut console, &["format", "--write", "a.vue"]);
+    assert!(read(&fs, "a.vue").contains("const ="));
+    assert!(result.is_err(), "run_cli returned {result:?}");
+    snapshot(
+        "format_write_checks_new_syntax_errors_in_component_scripts",
+        &fs,
+        console,
+        result,
+    );
+}

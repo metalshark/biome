@@ -4234,7 +4234,7 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             &path,
             query
                 .effective_settings(&settings)
-                .experimental_full_html_support_enabled(),
+                .full_html_support_for_path(path.as_path()),
         );
         let capabilities = self.features.get_deprecated_capabilities(language);
 
@@ -4830,7 +4830,9 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             FileContent::FromClient { content, .. } => {
                 let file_source = DocumentFileSource::from_path(
                     path.as_path(),
-                    settings.experimental_full_html_support_enabled(),
+                    settings_handle
+                        .effective_settings()
+                        .full_html_support_for_path(path.as_path()),
                 );
                 let state = self.parse_process_file_state(
                     &path,

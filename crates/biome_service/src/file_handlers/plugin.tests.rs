@@ -807,6 +807,179 @@ fn format_file_runs_additive_plugins_after_biome() {
     );
 }
 
+#[cfg(feature = "lang_html")]
+#[test]
+fn component_formatters_receive_the_whole_document_by_default() {
+    let mut guest = keyed_guest("svcformatter", "vue");
+    guest.add(
+        "matching",
+        br#"{"fileExtensions":["vue","svelte","astro"],"fileNames":[]}"#,
+    );
+    let files = [
+        ("/project/App.VuE", "<template><p>Hello</p></template>"),
+        (
+            "/project/App.svelte",
+            "<script>const x=1</script><p>{x}</p>",
+        ),
+        ("/project/App.astro", "---\nconst x=1\n---\n<p>{x}</p>"),
+    ];
+    let project = project(&guest, &files, entry()).unwrap();
+    for (path, input) in files {
+        let expected = format!("{input}\n");
+        assert!(project.format_features(path).supports_full_html_support());
+        assert_eq!(
+            project.format_write(path, FileContent::from_client(input)),
+            Some(expected.clone()),
+            "{path}"
+        );
+        project.open(path);
+        assert!(project.format_features(path).supports_full_html_support());
+        assert_eq!(project.format(path).unwrap(), expected, "{path}");
+        assert_eq!(
+            project.format_write(path, FileContent::FromServer),
+            Some(expected),
+            "{path}"
+        );
+    }
+}
+
+#[cfg(feature = "lang_html")]
+#[test]
+fn open_component_tracks_plugin_settings_changes() {
+    let path = "/project/App.vue";
+    let input = "<script>\nconst x=1\n</script>\n<p>Hello</p>";
+    let fs = MemoryFileSystem::default();
+    fs.insert(
+        "/project/plugin.wasm".into(),
+        keyed_guest("svcformatter", "vue").bytes(),
+    );
+    let mut workspace = crate::LocalWorkspace::new(
+        Arc::new(fs),
+        crossbeam::channel::unbounded().0,
+        tokio::sync::watch::channel(crate::workspace::ServiceNotification::IndexUpdated).0,
+        Arc::new(crate::workspace::NoopQueryProvider {}),
+        None,
+    );
+    workspace.use_lsp_database();
+    let OpenProjectResult { project_key } = workspace
+        .open_project(OpenProjectParams {
+            path: BiomePath::new("/project"),
+            open_uninitialized: true,
+        })
+        .unwrap();
+    let project = Project {
+        workspace: Box::new(workspace),
+        project_key,
+    };
+    let update = |configuration| {
+        project
+            .workspace
+            .update_settings(UpdateSettingsParams {
+                project_key,
+                configuration,
+                workspace_directory: Some(BiomePath::new("/project")),
+                extended_configurations: Default::default(),
+                module_graph_resolution_kind: ModuleGraphResolutionKind::None,
+            })
+            .unwrap();
+    };
+    let configured = |enabled: bool| Configuration {
+        html: Some(biome_configuration::HtmlConfiguration {
+            experimental_full_support_enabled: Some(enabled.into()),
+            ..Default::default()
+        }),
+        ..plugins(&["./plugin.wasm"])
+    };
+    update(configured(true));
+    project.open_editor(path, input, None);
+    let whole = format!("{input}\n");
+    let script = "const x = 1;\n";
+    assert_eq!(project.format(path).unwrap(), whole);
+    let check = |configuration, expected: &str| {
+        update(configuration);
+        assert_eq!(
+            project.format_features(path).supports_full_html_support(),
+            expected == whole
+        );
+        assert_eq!(project.format(path).unwrap(), expected);
+    };
+    check(configured(false), script);
+    check(plugins(&["./plugin.wasm"]), &whole);
+    check(plugins(&[]), script);
+    check(plugins(&["./plugin.wasm"]), &whole);
+    check(Configuration::default(), script);
+}
+
+#[cfg(feature = "lang_html")]
+#[test]
+fn component_formatter_uses_editor_settings() {
+    let path = "/project/App.vue";
+    let input = "<template><p>Hello</p></template>";
+    let formatter = |enabled: bool| {
+        Some(biome_configuration::FormatterConfiguration {
+            enabled: Some(enabled.into()),
+            ..Default::default()
+        })
+    };
+    let mut guest = keyed_guest("svcformatter", "vue");
+    guest.set_suffix(b"<!-- formatted -->");
+    let project = project_with(
+        &guest,
+        &[],
+        Configuration {
+            formatter: formatter(false),
+            ..plugins(&["./plugin.wasm"])
+        },
+    )
+    .unwrap();
+    let inline_config = Some(Box::new(Configuration {
+        formatter: formatter(true),
+        ..Default::default()
+    }));
+    project.open_editor(path, input, inline_config.clone());
+    let formatted = project
+        .workspace
+        .format_file(FormatFileParams {
+            project_key: project.project_key,
+            path: BiomePath::new(path),
+            inline_config,
+        })
+        .unwrap();
+    assert_eq!(formatted.as_code(), format!("{input}<!-- formatted -->"));
+}
+
+#[cfg(feature = "lang_html")]
+#[test]
+fn component_formatting_respects_explicit_opt_out_and_plugin_switches() {
+    let path = "/project/App.vue";
+    let input = "<script>\nconst x=1\n</script>\n<p>Hello</p>";
+    for (full_html, formatter) in [(Some(false), None), (None, Some(false))] {
+        let project = project_with(
+            &keyed_guest("svcformatter", "vue"),
+            &[(path, input)],
+            Configuration {
+                html: Some(biome_configuration::HtmlConfiguration {
+                    experimental_full_support_enabled: full_html.map(Into::into),
+                    ..Default::default()
+                }),
+                plugins: Some(Plugins(vec![PluginConfiguration::PathWithOptions(
+                    PluginWithOptions {
+                        formatter: formatter.map(|enabled| PluginToolSwitch {
+                            enabled: Some(enabled),
+                        }),
+                        ..entry()
+                    },
+                )])),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        project.open(path);
+        assert!(!project.format_features(path).supports_full_html_support());
+        assert_eq!(project.format(path).unwrap(), "const x = 1;\n");
+    }
+}
+
 #[test]
 fn additive_plugins_skip_mixed_case_component_scripts() {
     let path = "/project/App.VuE";

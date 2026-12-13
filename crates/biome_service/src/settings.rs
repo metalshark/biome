@@ -255,6 +255,22 @@ impl Settings {
         }
     }
 
+    /// Whole-document formatters need the component markup as well as its script.
+    pub(crate) fn full_html_support_for_path(
+        &self,
+        #[cfg_attr(
+            not(all(feature = "language_plugin", feature = "lang_html")),
+            expect(unused_variables)
+        )]
+        path: &Utf8Path,
+    ) -> bool {
+        #[cfg(all(feature = "language_plugin", feature = "lang_html"))]
+        if self.experimental_full_html_support.is_none() {
+            return self.language_plugins.formats_component(self, path);
+        }
+        self.experimental_full_html_support_enabled()
+    }
+
     pub fn experimental_js_embedded_snippets_enabled(&self) -> bool {
         #[cfg(feature = "lang_js")]
         {

@@ -252,7 +252,16 @@ impl FeaturesSupported {
             }
         }
 
-        if settings.as_ref().experimental_full_html_support_enabled() {
+        let full_html = settings.as_ref().experimental_full_html_support_enabled();
+        // Editors must only splice a script back into a component when the
+        // resolved parser actually extracted one.
+        #[cfg(all(feature = "language_plugin", feature = "lang_html"))]
+        let full_html = if crate::file_handlers::plugin::is_component_path(path) {
+            language.is_html_like()
+        } else {
+            full_html
+        };
+        if full_html {
             self.insert(FeatureKind::HtmlFullSupport, SupportKind::Supported);
         }
 
