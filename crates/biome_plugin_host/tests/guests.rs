@@ -1,7 +1,7 @@
 //! Runs published dprint plugins through the host.
 //!
 //! The modules are not checked in. Set `BIOME_PLUGIN_TEST_GUESTS` to a
-//! directory that holds any of `toml.wasm`, `markdown.wasm`,
+//! directory that holds any of `toml.wasm`, `markdown.wasm`, `pretty_yaml.wasm`,
 //! `dprint_plugin_4gl.wasm` and `sdk_guest.wasm` (built from
 //! `biome-plugin-sdk`'s `tests/guest`); each test skips when its module is
 //! missing.
@@ -284,4 +284,38 @@ fn sdk_guest_runs_every_capability() {
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].path, ["bogus"]);
     assert_eq!(issues[0].message, "Unknown option.");
+}
+
+#[test]
+fn schema_three_switches_configurations_and_transfers_multiple_chunks() {
+    let Some(bytes) = guest("pretty_yaml.wasm") else {
+        return;
+    };
+    let runtime = LanguageRuntime::new(RuntimeLimits::default()).unwrap();
+    let plugin = runtime.load(&bytes).unwrap();
+    let default = plugin.configure(PluginConfig::default()).unwrap();
+    let wide = plugin
+        .configure(PluginConfig {
+            global: GlobalConfig {
+                indent_width: Some(4),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        default
+            .file_matching()
+            .file_extensions
+            .iter()
+            .any(|ext| ext == "yaml")
+    );
+    let prefix = "# comment\n".repeat(500);
+    let text = format!("{prefix}a:\n b: 1\n");
+    for (config, indent) in [(&default, "  "), (&wide, "    "), (&default, "  ")] {
+        assert_eq!(
+            config.format("test.yaml", &text).unwrap(),
+            FormatOutcome::Changed(format!("{prefix}a:\n{indent}b: 1\n"))
+        );
+    }
 }

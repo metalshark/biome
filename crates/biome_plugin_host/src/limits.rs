@@ -5,7 +5,6 @@ const MIB: usize = 1024 * 1024;
 /// Resource limits applied to every plugin.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeLimits {
-    pub(crate) max_module_bytes: usize,
     pub(crate) max_input_bytes: usize,
     pub(crate) call_deadline: Duration,
     pub(crate) load_deadline: Duration,
@@ -21,7 +20,6 @@ pub struct RuntimeLimits {
 impl Default for RuntimeLimits {
     fn default() -> Self {
         Self {
-            max_module_bytes: 16 * MIB,
             max_input_bytes: 16 * MIB,
             call_deadline: Duration::from_secs(20),
             load_deadline: Duration::from_secs(5),
@@ -37,6 +35,19 @@ impl Default for RuntimeLimits {
 }
 
 impl RuntimeLimits {
+    /// Managed WASI runtimes can reserve a large heap before seeing any
+    /// input. The initial linear memory is declared in Wasm pages and does
+    /// not include the heap the runtime allocates during initialization.
+    #[cfg(feature = "engine")]
+    pub(crate) fn for_module(&self, shape: &crate::ModuleShape) -> Self {
+        let mut limits = self.clone();
+        if shape.uses_wasi && shape.min_memory_bytes >= 128 * MIB as u64 {
+            limits.memory_max = 1536 * MIB;
+            limits.memory_base = limits.memory_max;
+        }
+        limits
+    }
+
     /// Returns the memory a module may use before any input: what it needs
     /// to start, such as a large stack, plus the base allowance, capped at
     /// the maximum.

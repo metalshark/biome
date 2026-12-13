@@ -4,11 +4,9 @@ use std::fmt;
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum LoadError {
-    /// The module is larger than the host accepts.
-    TooLarge { size: usize, max: usize },
     /// The bytes are not a valid WebAssembly module.
     Malformed(String),
-    /// The module exports no `dprint_plugin_version_<N>` function.
+    /// The module exports neither a schema marker nor a legacy version getter.
     NoSchemaMarker,
     /// The module speaks a dprint plugin schema that the host does not support.
     UnsupportedSchema { version: u32 },
@@ -20,8 +18,6 @@ pub enum LoadError {
     UnsupportedImport { module: String, name: String },
     /// The module is a command (it exports `_start` without `_initialize`).
     CommandModule,
-    /// The module has a start function, which would run code during loading.
-    StartSection,
     /// The module declares more than one memory.
     MultipleMemories,
     /// An action is exported without the getter that returns its result.
@@ -38,13 +34,11 @@ pub enum LoadError {
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TooLarge { size, max } => write!(
-                f,
-                "the plugin module is {size} bytes, which is more than the limit of {max} bytes"
-            ),
-            Self::Malformed(reason) => write!(f, "the plugin is not a valid WebAssembly module: {reason}"),
+            Self::Malformed(reason) => {
+                write!(f, "the plugin is not a valid WebAssembly module: {reason}")
+            }
             Self::NoSchemaMarker => f.write_str(
-                "the plugin is not a dprint plugin: it exports no `dprint_plugin_version_<N>` function",
+                "the plugin exports neither a dprint schema marker nor `get_plugin_schema_version`",
             ),
             Self::UnsupportedSchema { version } if *version < 4 => write!(
                 f,
@@ -54,20 +48,27 @@ impl fmt::Display for LoadError {
                 f,
                 "the plugin uses dprint plugin schema {version}, which is newer than this version of Biome supports"
             ),
-            Self::InvalidMarker { name } => write!(f, "the plugin exports `{name}`, which is not a valid version marker"),
+            Self::InvalidMarker { name } => write!(
+                f,
+                "the plugin exports `{name}`, which is not a valid version marker"
+            ),
             Self::MissingExport { name } => write!(f, "the plugin does not export `{name}`"),
             Self::UnsupportedImport { module, name } => {
-                write!(f, "the plugin imports `{module}.{name}`, which Biome does not provide")
+                write!(
+                    f,
+                    "the plugin imports `{module}.{name}`, which Biome does not provide"
+                )
             }
             Self::CommandModule => f.write_str(
                 "the plugin is a command module: it exports `_start` without `_initialize`",
             ),
-            Self::StartSection => f.write_str("the plugin has a start function, which is not allowed"),
             Self::MultipleMemories => f.write_str("the plugin declares more than one memory"),
             Self::CapabilityClash { action, missing } => {
                 write!(f, "the plugin exports `{action}` without `{missing}`")
             }
-            Self::Instantiate(reason) => write!(f, "the plugin could not be instantiated: {reason}"),
+            Self::Instantiate(reason) => {
+                write!(f, "the plugin could not be instantiated: {reason}")
+            }
             Self::Info(reason) => write!(f, "the plugin returned invalid information: {reason}"),
         }
     }

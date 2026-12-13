@@ -3,15 +3,15 @@
 //! and of the lint extension.
 //!
 //! dprint instances are long-lived and stateful: a configuration is
-//! registered once per instance and reused across files. The pool keeps that
+//! reused across files until a different one is requested. The pool keeps that
 //! model and drops an instance after any fault, after a fixed number of calls,
 //! or when its memory grows past half the limit (or past what the module
 //! needs to start, if that is more), so state left by one call cannot leak
 //! into many later ones.
 
-use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -27,6 +27,7 @@ use wasmtime::{
     ResourceLimiter, Store, Trap, TypedFunc, WasmParams, WasmResults,
 };
 
+use crate::abi::WASI;
 use crate::validate::{validate_analysis, validate_text_output};
 use crate::{
     CallError, Capabilities, ConfigDiagnostic, FileMatching, LoadError, ModuleShape, PluginConfig,
@@ -96,8 +97,9 @@ impl LanguageRuntime {
     /// Checks, compiles and instantiates a module, and reads its plugin
     /// information, licence and lint information.
     pub fn load(&self, bytes: &[u8]) -> Result<LoadedPlugin, LoadError> {
-        let shape = ModuleShape::inspect(bytes, self.inner.limits.max_module_bytes)?;
-        let max_memory = self.inner.limits.memory_max as u64;
+        let shape = ModuleShape::inspect(bytes)?;
+        let limits = self.inner.limits.for_module(&shape);
+        let max_memory = limits.memory_max as u64;
         if shape.min_memory_bytes > max_memory {
             return Err(LoadError::Instantiate(format!(
                 "the module needs {} bytes of memory to start, more than the limit of {max_memory} bytes",
@@ -107,6 +109,7 @@ impl LanguageRuntime {
         let module = Module::from_binary(&self.inner.engine, bytes).map_err(instantiate_error)?;
         let plugin = Arc::new(PluginInner {
             runtime: self.clone(),
+            limits,
             module,
             shape,
             info: OnceLock::new(),
@@ -114,7 +117,6 @@ impl LanguageRuntime {
             lint_info: OnceLock::new(),
             pool: Mutex::new(Vec::new()),
             next_config_id: AtomicU32::new(1),
-            released: Arc::default(),
         });
 
         let deadline = self.inner.limits.load_deadline;
@@ -161,6 +163,7 @@ impl std::fmt::Debug for LoadedPlugin {
 
 struct PluginInner {
     runtime: LanguageRuntime,
+    limits: RuntimeLimits,
     module: Module,
     shape: ModuleShape,
     info: OnceLock<PluginInfo>,
@@ -168,10 +171,6 @@ struct PluginInner {
     lint_info: OnceLock<Option<LintInfo>>,
     pool: Mutex<Vec<PluginInstance>>,
     next_config_id: AtomicU32,
-    /// The ids of configurations whose [`ConfiguredPlugin`] handles were all
-    /// dropped. Each instance releases them before its next call. Ids are
-    /// never reused, so an id stays here after every instance released it.
-    released: Arc<Mutex<HashSet<u32>>>,
 }
 
 impl LoadedPlugin {
@@ -201,17 +200,6 @@ impl LoadedPlugin {
         Arc::strong_count(&self.inner)
     }
 
-    /// Returns how many configurations the idle instances hold registered.
-    #[cfg(test)]
-    pub(crate) fn registered_configs(&self) -> usize {
-        self.inner
-            .pool
-            .lock()
-            .iter()
-            .map(|instance| instance.registered.len())
-            .sum()
-    }
-
     /// Returns whether the plugin formats a byte range of a file.
     pub fn supports_range_formatting(&self) -> bool {
         self.inner.shape.capabilities.format_range
@@ -224,14 +212,30 @@ impl LoadedPlugin {
         let config_id = self.inner.next_config_id.fetch_add(1, Ordering::Relaxed);
         let registration = Arc::new(Registration {
             id: config_id,
-            json: to_json(&config)?,
-            released: Arc::downgrade(&self.inner.released),
+            json: if self.inner.shape.legacy {
+                to_json(&config.plugin)?
+            } else {
+                to_json(&config)?
+            },
+            global: self
+                .inner
+                .shape
+                .legacy
+                .then(|| to_json(&config.global))
+                .transpose()?,
         });
         let deadline = self.inner.limits().load_deadline;
         let capabilities = self.inner.shape.capabilities;
         let (diagnostics, file_matching, issues) =
             self.inner
                 .run(Some(&*registration), 0, deadline, |instance| {
+                    if instance.legacy_buffer.is_some() {
+                        return Ok((
+                            instance.call_getter_json("get_config_diagnostics", ())?,
+                            instance.call_getter_json("get_plugin_info", ())?,
+                            Vec::new(),
+                        ));
+                    }
                     let diagnostics: Vec<ConfigDiagnostic> =
                         instance.call_getter_json("get_config_diagnostics", (config_id as i32,))?;
                     let file_matching: FileMatching = instance
@@ -259,20 +263,10 @@ impl LoadedPlugin {
     }
 }
 
-/// A configuration registered with the plugin. Dropping the last handle
-/// marks it as released, so the instances that registered it free it.
 struct Registration {
     id: u32,
     json: Vec<u8>,
-    released: Weak<Mutex<HashSet<u32>>>,
-}
-
-impl Drop for Registration {
-    fn drop(&mut self) {
-        if let Some(released) = self.released.upgrade() {
-            released.lock().insert(self.id);
-        }
-    }
+    global: Option<Vec<u8>>,
 }
 
 /// A plugin with one registered configuration: the handle every file
@@ -404,7 +398,7 @@ impl ConfiguredPlugin {
             let code = match range {
                 Some((start, end)) => instance
                     .call::<(i32, i32, i32), i32>("format_range", (id, start as i32, end as i32))?,
-                None => instance.call::<(i32,), i32>("format", (id,))?,
+                None => instance.format(id)?,
             };
             match code {
                 0 => Ok(FormatOutcome::Unchanged),
@@ -446,7 +440,7 @@ impl ConfiguredPlugin {
         let max = self.plugin.inner.limits().max_diagnostics;
         self.run(Work::Format, text, |instance| {
             instance.write_input(path, None, text)?;
-            let code = instance.call::<(i32,), i32>("format", (id,))?;
+            let code = instance.format(id)?;
             match code {
                 0 | 1 => {
                     if code == 1 {
@@ -675,7 +669,6 @@ impl PluginInner {
                     },
                 };
                 instance.prepare(memory, ticks);
-                instance.release_stale(&self.released);
                 let result = registration
                     .map_or(Ok(()), |registration| {
                         instance.ensure_registered(registration)
@@ -687,11 +680,21 @@ impl PluginInner {
                     Ok(_) => true,
                     Err(error) => !error.poisons_instance(),
                 } && instance.calls < limits.calls_per_instance
-                    && instance.memory_size() <= pool_ceiling;
+                    && instance.store.data().limiter.allocated <= pool_ceiling;
                 (result, keep.then_some(instance))
             };
 
-        let pooled = self.pool.lock().pop();
+        let pooled = {
+            let mut pool = self.pool.lock();
+            let id = registration.map(|config| config.id);
+            match pool
+                .iter()
+                .rposition(|instance| instance.active_config == id)
+            {
+                Some(index) => Some(pool.swap_remove(index)),
+                None => pool.pop(),
+            }
+        };
         let had_history = pooled.as_ref().is_some_and(|instance| instance.calls > 0);
         let stack_size = limits.wasm_stack + HOST_STACK_MARGIN;
 
@@ -723,7 +726,7 @@ impl PluginInner {
     }
 
     fn limits(&self) -> &RuntimeLimits {
-        &self.runtime.inner.limits
+        &self.limits
     }
 
     fn memory_floor(&self) -> usize {
@@ -734,15 +737,15 @@ impl PluginInner {
         let runtime = &self.runtime.inner;
         let mut store = Store::new(
             &runtime.engine,
-            HostState::new(&runtime.limits, self.memory_floor()),
+            HostState::new(self.limits(), self.memory_floor()),
         );
         store.limiter(|state| &mut state.limiter);
-        store.set_epoch_deadline(ticks(runtime.limits.load_deadline));
+        store.set_epoch_deadline(ticks(self.limits().load_deadline));
         store.epoch_deadline_trap();
         let instance = runtime
             .linker
             .instantiate(&mut store, &self.module)
-            .map_err(|error| CallError::Trap(error.to_string()))?;
+            .map_err(trap_error)?;
         let memory = instance
             .get_memory(&mut store, "memory")
             .ok_or(CallError::Unsupported("memory"))?;
@@ -750,23 +753,36 @@ impl PluginInner {
             store,
             instance,
             memory,
-            registered: HashSet::new(),
+            legacy_buffer: None,
+            active_config: None,
             calls: 0,
         };
         if self.shape.has_initialize {
             instance.call::<(), ()>("_initialize", ())?;
         }
+        if self.shape.legacy {
+            let version = instance.call::<(), u32>("get_plugin_schema_version", ())?;
+            if version != 3 {
+                return Err(CallError::InvalidOutput(format!(
+                    "expected dprint schema 3, got {version}"
+                )));
+            }
+            let size = instance.call::<(), u32>("get_wasm_memory_buffer_size", ())?;
+            instance.legacy_buffer = Some(NonZeroUsize::new(size as usize).ok_or_else(|| {
+                CallError::InvalidOutput("empty schema 3 transfer buffer".into())
+            })?);
+        }
         Ok(instance)
     }
 }
 
-/// One instance of a plugin module with its own memory and registered
-/// configurations.
+/// One instance of a plugin module with its own memory and active configuration.
 struct PluginInstance {
     store: Store<HostState>,
     instance: Instance,
     memory: Memory,
-    registered: HashSet<u32>,
+    legacy_buffer: Option<NonZeroUsize>,
+    active_config: Option<u32>,
     calls: u32,
 }
 
@@ -783,33 +799,38 @@ impl PluginInstance {
         self.memory.data_size(&self.store)
     }
 
-    /// Frees the configurations in `released` that this instance registered.
-    /// A plugin without `release_config` keeps them until the instance is
-    /// dropped.
-    fn release_stale(&mut self, released: &Mutex<HashSet<u32>>) {
-        let stale: Vec<u32> = {
-            let released = released.lock();
-            self.registered
-                .iter()
-                .filter(|id| released.contains(id))
-                .copied()
-                .collect()
-        };
-        for id in stale {
-            self.registered.remove(&id);
-            // A failure here surfaces in the call that follows.
-            let _ = self.call::<(i32,), ()>("release_config", (id as i32,));
-        }
-    }
-
+    // Some schema 4 plugins accept configuration IDs but keep only one
+    // configuration. Release the old one before registering its replacement.
     fn ensure_registered(&mut self, registration: &Registration) -> Result<(), CallError> {
-        if self.registered.contains(&registration.id) {
+        if self.active_config == Some(registration.id) {
             return Ok(());
         }
-        self.write_shared(&registration.json)?;
-        self.call::<(i32,), ()>("register_config", (registration.id as i32,))?;
-        self.registered.insert(registration.id);
+        let previous = self.active_config.take();
+        if let Some(global) = &registration.global {
+            self.write_shared(global)?;
+            self.call::<(), ()>("set_global_config", ())?;
+            self.write_shared(&registration.json)?;
+            self.call::<(), ()>("set_plugin_config", ())?;
+        } else {
+            if let Some(id) = previous
+                && let Err(error) = self.call::<_, ()>("release_config", (id,))
+                && !matches!(error, CallError::Unsupported(_))
+            {
+                return Err(error);
+            }
+            self.write_shared(&registration.json)?;
+            self.call::<(i32,), ()>("register_config", (registration.id as i32,))?;
+        }
+        self.active_config = Some(registration.id);
         Ok(())
+    }
+
+    fn format(&mut self, id: i32) -> Result<i32, CallError> {
+        if self.legacy_buffer.is_some() {
+            self.call("format", ())
+        } else {
+            self.call("format", (id,))
+        }
     }
 
     fn func<P: WasmParams, R: WasmResults>(
@@ -903,6 +924,17 @@ impl PluginInstance {
             size: bytes.len(),
             max: i32::MAX as usize,
         })?;
+        if let Some(size) = self.legacy_buffer {
+            self.call::<_, ()>("clear_shared_bytes", (len,))?;
+            for chunk in bytes.chunks(size.get()) {
+                let ptr = self.call::<(), u32>("get_wasm_memory_buffer", ())?;
+                self.memory
+                    .write(&mut self.store, ptr as usize, chunk)
+                    .map_err(|_| shared_buffer_outside_memory())?;
+                self.call::<_, ()>("add_to_shared_bytes_from_buffer", (chunk.len() as u32,))?;
+            }
+            return Ok(());
+        }
         let ptr = self.call::<(i32,), i32>("clear_shared_bytes", (len,))?;
         self.memory
             .write(&mut self.store, ptr as u32 as usize, bytes)
@@ -916,6 +948,23 @@ impl PluginInstance {
             as usize;
         if len == 0 {
             return Ok(Vec::new());
+        }
+        if let Some(size) = self.legacy_buffer {
+            if len > self.memory_size() {
+                return Err(shared_buffer_outside_memory());
+            }
+            let mut bytes = vec![0; len];
+            for (index, chunk) in bytes.chunks_mut(size.get()).enumerate() {
+                self.call::<_, ()>(
+                    "set_buffer_with_shared_bytes",
+                    ((index * size.get()) as u32, chunk.len() as u32),
+                )?;
+                let ptr = self.call::<(), u32>("get_wasm_memory_buffer", ())?;
+                self.memory
+                    .read(&self.store, ptr as usize, chunk)
+                    .map_err(|_| shared_buffer_outside_memory())?;
+            }
+            return Ok(bytes);
         }
         let ptr = self.call::<(), i32>("get_shared_bytes_ptr", ())? as u32 as usize;
         // Checked before allocating, so a bogus length can't make the host
@@ -956,7 +1005,7 @@ fn shared_buffer_outside_memory() -> CallError {
 }
 
 fn instantiate_error(error: wasmtime::Error) -> LoadError {
-    LoadError::Instantiate(error.to_string())
+    LoadError::Instantiate(format!("{error:#}"))
 }
 
 /// Converts a deadline to epoch ticks, at least one.
@@ -982,8 +1031,6 @@ struct HostState {
     limiter: Limiter,
     stderr: Vec<u8>,
     max_stderr: usize,
-    /// The buffer `host_write_buffer` copies into guest memory.
-    host_buffer: Vec<u8>,
 }
 
 impl HostState {
@@ -991,34 +1038,45 @@ impl HostState {
         Self {
             limiter: Limiter {
                 max_memory,
+                allocated: 0,
+                before_growth: 0,
                 denied: false,
             },
             stderr: Vec::new(),
             max_stderr: limits.max_stderr_bytes,
-            host_buffer: Vec::new(),
         }
     }
 }
 
-/// Caps linear memory and records a denied growth, so an out-of-memory abort
-/// is reported as [`CallError::MemoryLimit`] instead of a crash.
+/// Shares one budget across linear memory and the Wasm GC heap. A denied growth
+/// is recorded so an out-of-memory abort is reported as [`CallError::MemoryLimit`].
 struct Limiter {
     max_memory: usize,
+    allocated: usize,
+    before_growth: usize,
     denied: bool,
 }
 
 impl ResourceLimiter for Limiter {
     fn memory_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
         _maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        let allowed = desired <= self.max_memory;
-        if !allowed {
+        let growth = desired.saturating_sub(current);
+        if growth > self.max_memory.saturating_sub(self.allocated) {
             self.denied = true;
+            return Ok(false);
         }
-        Ok(allowed)
+        self.before_growth = self.allocated;
+        self.allocated += growth;
+        Ok(true)
+    }
+
+    fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.allocated = self.before_growth;
+        Ok(())
     }
 
     fn table_growing(
@@ -1038,8 +1096,7 @@ fn guest_memory(caller: &mut Caller<'_, HostState>) -> wasmtime::Result<Memory> 
     }
 }
 
-/// Defines the imports a plugin may use: dprint's five host functions and
-/// `env.fd_write`.
+mod wasi;
 fn host_linker(engine: &Engine) -> wasmtime::Result<Linker<HostState>> {
     let mut linker = Linker::new(engine);
 
@@ -1047,87 +1104,62 @@ fn host_linker(engine: &Engine) -> wasmtime::Result<Linker<HostState>> {
     // never fires.
     linker.func_wrap("dprint", "host_has_cancelled", || -> i32 { 0 })?;
 
-    linker.func_wrap(
-        "dprint",
-        "host_write_buffer",
-        |mut caller: Caller<'_, HostState>, pointer: i32| -> wasmtime::Result<()> {
-            let buffer = std::mem::take(&mut caller.data_mut().host_buffer);
-            let memory = guest_memory(&mut caller)?;
-            memory.write(caller.as_context_mut(), pointer as u32 as usize, &buffer)?;
-            Ok(())
-        },
-    )?;
-
-    // Formatting embedded code through other plugins is not provided; the
-    // guest receives an ordinary error and leaves the code as written.
+    // With no embedded formatter, dprint expects "unchanged" (0). Returning
+    // an error here can abort formatting of the enclosing document.
     linker.func_wrap(
         "dprint",
         "host_format",
-        |mut caller: Caller<'_, HostState>,
-         _path_ptr: i32,
-         _path_len: i32,
-         _start: i32,
-         _end: i32,
-         _config_ptr: i32,
-         _config_len: i32,
-         _text_ptr: i32,
-         _text_len: i32|
-         -> i32 {
-            caller.data_mut().host_buffer =
-                b"Biome does not format embedded code through plugins".to_vec();
-            2
-        },
+        |_: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { 0 },
     )?;
     linker.func_wrap("dprint", "host_get_formatted_text", || -> i32 { 0 })?;
-    linker.func_wrap(
-        "dprint",
-        "host_get_error_text",
-        |caller: Caller<'_, HostState>| -> i32 { caller.data().host_buffer.len() as i32 },
-    )?;
+    linker.func_wrap("dprint", "host_get_error_text", || -> i32 { 0 })?;
+    linker.func_wrap("dprint", "host_write_buffer", |_: i32| {})?;
 
-    linker.func_wrap(
-        "env",
-        "fd_write",
-        |mut caller: Caller<'_, HostState>,
-         _fd: i32,
-         iovs: i32,
-         iovs_len: i32,
-         nwritten: i32|
-         -> wasmtime::Result<i32> {
-            // Host functions run outside the epoch deadline, so the work done
-            // here is bounded by the number of iovecs, and bytes are copied
-            // only while the stderr buffer has room.
-            const MAX_IOVECS: u32 = 1024;
-            let memory = guest_memory(&mut caller)?;
-            let iovs_len = u32::try_from(iovs_len).unwrap_or(0);
-            if iovs_len > MAX_IOVECS {
-                return Err(wasmtime::Error::msg("fd_write: too many iovecs"));
-            }
-            let mut written: u32 = 0;
-            for index in 0..iovs_len {
-                let (data, state) = memory.data_and_store_mut(&mut caller);
-                let offset = (iovs as u32 as usize).saturating_add(index as usize * 8);
-                let iovec = data
-                    .get(offset..offset.saturating_add(8))
-                    .ok_or_else(|| wasmtime::Error::msg("fd_write: iovec outside memory"))?;
-                let ptr = u32::from_le_bytes([iovec[0], iovec[1], iovec[2], iovec[3]]) as usize;
-                let len = u32::from_le_bytes([iovec[4], iovec[5], iovec[6], iovec[7]]);
-                let chunk = data
-                    .get(ptr..ptr.saturating_add(len as usize))
-                    .ok_or_else(|| wasmtime::Error::msg("fd_write: buffer outside memory"))?;
-                let room = state.max_stderr.saturating_sub(state.stderr.len());
-                state.stderr.extend(&chunk[..chunk.len().min(room)]);
-                written = written.saturating_add(len);
-            }
-            memory.write(
-                caller.as_context_mut(),
-                nwritten as u32 as usize,
-                &written.to_le_bytes(),
-            )?;
-            Ok(0)
-        },
-    )?;
-
+    wasi::link(&mut linker)?;
+    for namespace in ["env", WASI] {
+        linker.func_wrap(
+            namespace,
+            "fd_write",
+            |mut caller: Caller<'_, HostState>,
+             _fd: i32,
+             iovs: i32,
+             iovs_len: i32,
+             nwritten: i32|
+             -> wasmtime::Result<i32> {
+                // Host functions run outside the epoch deadline, so the work done
+                // here is bounded by the number of iovecs, and bytes are copied
+                // only while the stderr buffer has room.
+                const MAX_IOVECS: u32 = 1024;
+                let memory = guest_memory(&mut caller)?;
+                let iovs_len = u32::try_from(iovs_len).unwrap_or(0);
+                if iovs_len > MAX_IOVECS {
+                    return Err(wasmtime::Error::msg("fd_write: too many iovecs"));
+                }
+                let mut written: u32 = 0;
+                for index in 0..iovs_len {
+                    let (data, state) = memory.data_and_store_mut(&mut caller);
+                    let offset = (iovs as u32 as usize).saturating_add(index as usize * 8);
+                    let iovec = data
+                        .get(offset..offset.saturating_add(8))
+                        .ok_or_else(|| wasmtime::Error::msg("fd_write: iovec outside memory"))?;
+                    let ptr = u32::from_le_bytes([iovec[0], iovec[1], iovec[2], iovec[3]]) as usize;
+                    let len = u32::from_le_bytes([iovec[4], iovec[5], iovec[6], iovec[7]]);
+                    let chunk = data
+                        .get(ptr..ptr.saturating_add(len as usize))
+                        .ok_or_else(|| wasmtime::Error::msg("fd_write: buffer outside memory"))?;
+                    let room = state.max_stderr.saturating_sub(state.stderr.len());
+                    state.stderr.extend(&chunk[..chunk.len().min(room)]);
+                    written = written.saturating_add(len);
+                }
+                memory.write(
+                    caller.as_context_mut(),
+                    nwritten as u32 as usize,
+                    &written.to_le_bytes(),
+                )?;
+                Ok(0)
+            },
+        )?;
+    }
     Ok(linker)
 }
 

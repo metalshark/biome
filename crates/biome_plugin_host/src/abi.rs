@@ -1,4 +1,4 @@
-//! The names that dprint's plugin protocol (schema 4) and the Biome lint
+//! The names that dprint's plugin protocol (schemas 3 and 4) and the Biome lint
 //! extension give to exports and imports, and the check of a module against
 //! them before any of its code runs.
 
@@ -6,7 +6,7 @@ use wasmparser::{Parser, Payload, TypeRef};
 
 use crate::LoadError;
 
-/// The dprint plugin schema that the host implements.
+/// The newest dprint plugin schema the host implements.
 pub const SUPPORTED_SCHEMA: u32 = 4;
 
 /// The newest lint extension version that the host implements.
@@ -15,14 +15,25 @@ pub const SUPPORTED_LINT_VERSION: u32 = 1;
 const SCHEMA_MARKER_PREFIX: &str = "dprint_plugin_version_";
 const LINT_MARKER_PREFIX: &str = "biome_plugin_version_";
 
-/// Exports that every schema 4 plugin has.
+const SCHEMA_3_EXPORTS: &[&str] = &[
+    "get_wasm_memory_buffer",
+    "get_wasm_memory_buffer_size",
+    "set_buffer_with_shared_bytes",
+    "add_to_shared_bytes_from_buffer",
+    "set_global_config",
+    "set_plugin_config",
+];
+
+const SCHEMA_4_EXPORTS: &[&str] = &[
+    "get_shared_bytes_ptr",
+    "register_config",
+    "get_config_file_matching",
+];
+
 const REQUIRED_EXPORTS: &[&str] = &[
     "memory",
-    "get_shared_bytes_ptr",
     "clear_shared_bytes",
-    "register_config",
     "get_config_diagnostics",
-    "get_config_file_matching",
     "get_resolved_config",
     "get_license_text",
     "get_plugin_info",
@@ -65,6 +76,10 @@ pub struct Capabilities {
 /// What a module exports and imports, checked against the protocol.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModuleShape {
+    /// Schema 3 exports a version getter instead of a versioned marker.
+    pub legacy: bool,
+    /// The module imports functions from WASI preview 1.
+    pub uses_wasi: bool,
     /// The lint extension version that host and plugin share, or `None` when
     /// the plugin exports no lint extension marker the host supports.
     pub lint_version: Option<u32>,
@@ -81,17 +96,11 @@ pub struct ModuleShape {
 
 impl ModuleShape {
     /// Checks a module without compiling or running it.
-    pub fn inspect(bytes: &[u8], max_size: usize) -> Result<Self, LoadError> {
-        if bytes.len() > max_size {
-            return Err(LoadError::TooLarge {
-                size: bytes.len(),
-                max: max_size,
-            });
-        }
-
+    pub fn inspect(bytes: &[u8]) -> Result<Self, LoadError> {
         let malformed =
             |error: wasmparser::BinaryReaderError| LoadError::Malformed(error.to_string());
         let mut exports = Vec::new();
+        let mut uses_wasi = false;
         let mut memories = 0_usize;
         let mut min_memory_bytes = 0_u64;
 
@@ -104,6 +113,7 @@ impl ModuleShape {
                             memories += 1;
                             min_memory_bytes = memory_bytes(&memory);
                         }
+                        uses_wasi |= import.module == WASI;
                         check_import(import.module, import.name, &import.ty)?;
                     }
                 }
@@ -113,7 +123,6 @@ impl ModuleShape {
                         min_memory_bytes = memory_bytes(&memory.map_err(malformed)?);
                     }
                 }
-                Payload::StartSection { .. } => return Err(LoadError::StartSection),
                 Payload::ExportSection(reader) => {
                     for export in reader {
                         exports.push(export.map_err(malformed)?.name.to_string());
@@ -127,26 +136,31 @@ impl ModuleShape {
             return Err(LoadError::MultipleMemories);
         }
 
-        let mut shape = Self::from_exports(&exports)?;
+        let mut shape = Self::from_exports(&exports, uses_wasi)?;
         shape.min_memory_bytes = min_memory_bytes;
         Ok(shape)
     }
 
-    fn from_exports(exports: &[String]) -> Result<Self, LoadError> {
+    fn from_exports(exports: &[String], uses_wasi: bool) -> Result<Self, LoadError> {
         let has = |name: &str| exports.iter().any(|export| export == name);
 
         // dprint reads the first schema marker in export order, so this does too.
-        let schema_version = exports
+        let legacy = match exports
             .iter()
             .find_map(|name| parse_marker(name, SCHEMA_MARKER_PREFIX))
-            .ok_or(LoadError::NoSchemaMarker)??;
-        if schema_version != SUPPORTED_SCHEMA {
-            return Err(LoadError::UnsupportedSchema {
-                version: schema_version,
-            });
-        }
-
-        for name in REQUIRED_EXPORTS {
+            .transpose()?
+        {
+            Some(SUPPORTED_SCHEMA) => false,
+            Some(version) => return Err(LoadError::UnsupportedSchema { version }),
+            None if has("get_plugin_schema_version") => true,
+            None => return Err(LoadError::NoSchemaMarker),
+        };
+        let required = if legacy {
+            SCHEMA_3_EXPORTS
+        } else {
+            SCHEMA_4_EXPORTS
+        };
+        for name in required.iter().chain(REQUIRED_EXPORTS) {
             if !has(name) {
                 return Err(LoadError::MissingExport { name });
             }
@@ -155,6 +169,18 @@ impl ModuleShape {
         let has_initialize = has("_initialize");
         if has("_start") && !has_initialize {
             return Err(LoadError::CommandModule);
+        }
+
+        if legacy {
+            return Ok(Self {
+                legacy,
+                uses_wasi,
+                lint_version: None,
+                unsupported_lint_versions: Vec::new(),
+                capabilities: Capabilities::default(),
+                has_initialize,
+                min_memory_bytes: 0,
+            });
         }
 
         let mut lint_versions = exports
@@ -216,6 +242,8 @@ impl ModuleShape {
         };
 
         Ok(Self {
+            legacy,
+            uses_wasi,
             lint_version,
             unsupported_lint_versions,
             capabilities,
@@ -245,13 +273,44 @@ fn parse_marker(name: &str, prefix: &str) -> Option<Result<u32, LoadError>> {
     }))
 }
 
-/// Accepts only function imports: the `dprint` host functions and
-/// `env.fd_write`.
+pub(crate) const WASI: &str = "wasi_snapshot_preview1";
+
+/// Only the preview 1 imports used by formatter runtimes are linked.
+const WASI_IMPORTS: &[&str] = &[
+    "clock_time_get",
+    "environ_get",
+    "environ_sizes_get",
+    "fd_advise",
+    "fd_close",
+    "fd_fdstat_get",
+    "fd_fdstat_set_flags",
+    "fd_filestat_get",
+    "fd_filestat_set_size",
+    "fd_pread",
+    "fd_prestat_dir_name",
+    "fd_prestat_get",
+    "fd_pwrite",
+    "fd_read",
+    "fd_readdir",
+    "fd_seek",
+    "fd_sync",
+    "fd_write",
+    "path_filestat_get",
+    "path_open",
+    "path_readlink",
+    "path_unlink_file",
+    "poll_oneoff",
+    "proc_exit",
+    "random_get",
+    "sched_yield",
+];
+
 fn check_import(module: &str, name: &str, ty: &TypeRef) -> Result<(), LoadError> {
     let allowed = matches!(ty, TypeRef::Func(_))
         && match module {
             "dprint" => DPRINT_IMPORTS.contains(&name),
             "env" => name == "fd_write",
+            WASI => WASI_IMPORTS.contains(&name),
             _ => false,
         };
     if allowed {

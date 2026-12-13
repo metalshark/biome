@@ -1890,6 +1890,7 @@ dependencies = [
  "biome_plugin_host",
  "biome_plugin_types",
  "biome_rowan",
+ "getrandom 0.2.15",
  "parking_lot 0.13.0",
  "serde",
  "serde_json",

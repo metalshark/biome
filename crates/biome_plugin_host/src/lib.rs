@@ -1,8 +1,7 @@
 //! Loads and runs WebAssembly language plugins.
 //!
-//! A language plugin is a WebAssembly core module for `wasm32-unknown-unknown`
-//! that implements dprint's plugin protocol, schema version 4, so the same
-//! file formats code in dprint and in Biome. A plugin that also exports
+//! A language plugin is a WebAssembly core module implementing dprint schema 4
+//! or the legacy schema 3 buffer protocol. A schema 4 plugin that also exports
 //! `biome_plugin_version_1` implements the lint extension, whose JSON
 //! documents are defined in `biome_plugin_types`: lint rules, assist actions,
 //! fixes and structured syntax diagnostics.

@@ -50,6 +50,19 @@ fn sample_analysis() -> Analysis {
 }
 
 #[test]
+fn linear_memory_and_gc_share_the_instance_budget() {
+    let mut limiter = HostState::new(&test_limits(), 100).limiter;
+    assert!(limiter.memory_growing(0, 75, None).unwrap());
+    assert!(!limiter.memory_growing(0, 26, None).unwrap());
+    assert!(limiter.memory_growing(0, 25, None).unwrap());
+    limiter
+        .memory_grow_failed(wasmtime::Error::msg("allocation failed"))
+        .unwrap();
+    assert!(limiter.memory_growing(75, 100, None).unwrap());
+    assert!(!limiter.memory_growing(0, 1, None).unwrap());
+}
+
+#[test]
 fn loads_plugin_information() {
     let runtime = LanguageRuntime::new(test_limits()).unwrap();
     let plugin = runtime.load(&Guest::plain().bytes()).unwrap();
@@ -58,6 +71,35 @@ fn loads_plugin_information() {
     assert_eq!(plugin.license_text(), "MIT");
     assert!(plugin.lint_info().is_none());
     assert!(!plugin.supports_range_formatting());
+}
+
+#[test]
+fn loads_a_module_larger_than_its_memory_limit() {
+    let runtime = LanguageRuntime::new(test_limits()).unwrap();
+    let mut bytes = Guest::plain().bytes();
+    // A 16 MiB custom section with an empty name occupies no guest memory.
+    bytes.extend_from_slice(&[0, 0x80, 0x80, 0x80, 0x08]);
+    bytes.resize(bytes.len() + 16 * 1024 * 1024, 0);
+    runtime.load(&bytes).unwrap();
+}
+
+#[test]
+fn reports_no_change_when_embedded_formatting_is_unavailable() {
+    let runtime = LanguageRuntime::new(test_limits()).unwrap();
+    let mut store = Store::new(&runtime.inner.engine, HostState::new(&test_limits(), 0));
+    let format = runtime
+        .inner
+        .linker
+        .get(&mut store, "dprint", "host_format")
+        .unwrap()
+        .into_func()
+        .unwrap()
+        .typed::<(i32, i32, i32, i32, i32, i32, i32, i32), i32>(&store)
+        .unwrap();
+    assert_eq!(
+        format.call(&mut store, (0, 0, 0, 0, 0, 0, 0, 0)).unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -371,18 +413,27 @@ fn calls_from_several_threads_share_the_pool() {
 }
 
 #[test]
-fn dropped_configurations_are_released() {
+fn releases_the_active_configuration_before_switching() {
     let runtime = LanguageRuntime::new(test_limits()).unwrap();
-    let plugin = runtime.load(&Guest::plain().bytes()).unwrap();
+    let wat = Guest::plain()
+        .wat()
+        .replace(
+            "(global.set $config_len",
+            "(if (global.get $config_len) (then unreachable)) (global.set $config_len",
+        )
+        .replace(
+            r#"(export "release_config") (param i32))"#,
+            r#"(export "release_config") (param i32) (global.set $config_len (i32.const 0)))"#,
+        );
+    let plugin = runtime.load(&wat::parse_str(wat).unwrap()).unwrap();
     let first = plugin.configure(PluginConfig::default()).unwrap();
     let second = plugin.configure(PluginConfig::default()).unwrap();
     first.format("a.test", "abc").unwrap();
-    second.format("a.test", "abc").unwrap();
-    assert_eq!(plugin.registered_configs(), 2);
-
     drop(first);
     second.format("a.test", "abc").unwrap();
-    assert_eq!(plugin.registered_configs(), 1);
+    let pool = plugin.inner.pool.lock();
+    assert_eq!(pool.len(), 1);
+    assert_eq!(pool[0].calls, 5);
 }
 
 #[test]
@@ -506,6 +557,74 @@ fn format_uses_the_format_memory_per_input_byte() {
     };
     assert_eq!(format_with(1, 200_000), Ok(FormatOutcome::Unchanged));
     assert_eq!(format_with(200_000, 1), Err(CallError::MemoryLimit));
+}
+
+#[test]
+fn start_runs_with_the_load_deadline() {
+    let runtime = LanguageRuntime::new(RuntimeLimits {
+        load_deadline: Duration::from_millis(50),
+        ..test_limits()
+    })
+    .unwrap();
+    let wat = Guest::plain().wat().replacen(
+        "(memory ",
+        "(func $start (loop br 0)) (start $start) (memory ",
+        1,
+    );
+    let err = runtime.load(&wat::parse_str(wat).unwrap()).unwrap_err();
+    assert!(err.to_string().contains("time limit"), "{err}");
+}
+
+#[test]
+fn wasi_start_has_no_environment_or_preopened_directories() {
+    let runtime = LanguageRuntime::new(test_limits()).unwrap();
+    let wat = Guest::plain().wat().replacen("(memory ", r#"
+      (import "wasi_snapshot_preview1" "environ_sizes_get" (func $sizes (param i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_prestat_get" (func $prestat (param i32 i32) (result i32)))
+      (func $start
+        (i64.store (i32.const 0) (i64.const -1))
+        (if (call $sizes (i32.const 0) (i32.const 4)) (then unreachable))
+        (if (i64.ne (i64.load (i32.const 0)) (i64.const 0)) (then unreachable))
+        (if (i32.ne (call $prestat (i32.const 3) (i32.const 0)) (i32.const 8)) (then unreachable)))
+      (start $start) (memory "#, 1);
+    runtime.load(&wat::parse_str(wat).unwrap()).unwrap();
+}
+
+#[test]
+fn only_large_wasi_modules_receive_the_larger_heap() {
+    let runtime = LanguageRuntime::new(RuntimeLimits::default()).unwrap();
+    for (pages, wasi, max_mib) in [(2047, true, 256), (2048, false, 256), (2048, true, 1536)] {
+        let mut guest = Guest::plain();
+        guest.set_initial_pages(pages);
+        let mut wat = guest.wat();
+        if wasi {
+            wat = wat.replacen(
+                "(module",
+                r#"(module (import "wasi_snapshot_preview1" "sched_yield" (func (result i32)))"#,
+                1,
+            );
+        }
+        let plugin = runtime.load(&wat::parse_str(wat).unwrap()).unwrap();
+        assert_eq!(plugin.inner.limits().memory_max, max_mib * 1024 * 1024);
+    }
+}
+
+#[test]
+fn switching_configurations_restores_the_previous_options() {
+    let runtime = LanguageRuntime::new(test_limits()).unwrap();
+    let plugin = runtime.load(&Guest::plain().bytes()).unwrap();
+    let first = plugin.configure(PluginConfig::default()).unwrap();
+    let mut config = PluginConfig::default();
+    config.global.line_width = Some(100);
+    let second = plugin.configure(config).unwrap();
+
+    for (configured, width) in [(&first, None), (&second, Some(100)), (&first, None)] {
+        let FormatOutcome::Changed(echo) = configured.format("a.test", "?").unwrap() else {
+            panic!("the guest echoes its configuration");
+        };
+        let sent: PluginConfig = serde_json::from_str(echo.lines().nth(2).unwrap()).unwrap();
+        assert_eq!(sent.global.line_width, width);
+    }
 }
 
 #[test]
