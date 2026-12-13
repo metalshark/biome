@@ -5425,6 +5425,7 @@ impl Workspace for WorkspaceServerWithDb<'_> {
         let should_format =
             params.should_format && (format_with_errors || !state.has_errors_for_formatting());
         params.should_format = should_format;
+        let categories = params.rule_categories;
         let settings_handle =
             self.settings_handle_with_query(&settings, EditorFeatures::default(), query);
         #[cfg(feature = "module_graph")]
@@ -5442,7 +5443,7 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             root,
             skipped_suggested_fixes,
             actions,
-            errors,
+            mut errors,
         } = fixed;
         let file_source = state.file_source;
         let fixed_source = root.into_source_text();
@@ -5456,11 +5457,28 @@ impl Workspace for WorkspaceServerWithDb<'_> {
                 &settings_handle,
                 settings.experimental_full_html_support_enabled(),
             )?;
-            self.format_file_state(&settings_handle, &path, &state, false)?
-                .map_or_else(
-                    || state.parsed.send_node(&state.db).into_source_text(),
-                    |(code, _)| code,
-                )
+            match self.format_file_state(&settings_handle, &path, &state, false)? {
+                Some((code, from_plugin)) => {
+                    if from_plugin && categories.is_syntax() && code != fixed_file {
+                        let analyzed = categories.is_lint() || categories.is_assist();
+                        let formatted = self.parse_process_file_state(
+                            &path,
+                            &code,
+                            file_source,
+                            &settings_handle,
+                            settings.experimental_full_html_support_enabled(),
+                        )?;
+                        #[cfg(feature = "language_plugin")]
+                        if matches!(file_source, DocumentFileSource::Plugin(_)) {
+                            errors = errors
+                                .saturating_sub(state.error_count(&settings, &path, analyzed));
+                        }
+                        errors += formatted.error_count(&settings, &path, analyzed);
+                    }
+                    code
+                }
+                None => state.parsed.send_node(&state.db).into_source_text(),
+            }
         } else {
             fixed_source
         };

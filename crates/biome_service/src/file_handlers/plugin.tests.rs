@@ -6,7 +6,8 @@ use std::str::FromStr;
 
 use biome_configuration::analyzer::AnalyzerSelector;
 use biome_configuration::{
-    Configuration, OverrideFormatterConfiguration, OverrideGlobs, OverridePattern, Overrides,
+    Configuration, LinterConfiguration, OverrideFormatterConfiguration, OverrideGlobs,
+    OverridePattern, Overrides,
 };
 use biome_diagnostics::{Diagnostic, Severity};
 use biome_fs::{BiomePath, MemoryFileSystem};
@@ -25,9 +26,10 @@ use crate::Workspace;
 use crate::projects::ProjectKey;
 use crate::settings::ModuleGraphResolutionKind;
 use crate::workspace::{
-    FeaturesBuilder, FileContent, FormatFileParams, GetSyntaxTreeParams, IgnoreKind,
-    OpenFileParams, OpenProjectParams, OpenProjectResult, PullDiagnosticsParams,
-    PullDiagnosticsResult, SupportsFeatureParams, UpdateSettingsParams, server,
+    FeaturesBuilder, FileContent, FixFileMode, FixFileParams, FormatFileParams,
+    GetSyntaxTreeParams, IgnoreKind, OpenFileParams, OpenProjectParams, OpenProjectResult,
+    PullDiagnosticsParams, PullDiagnosticsResult, SupportsFeatureParams, UpdateSettingsParams,
+    server,
 };
 
 /// Gives each test its own extension, because the language registry is
@@ -236,6 +238,24 @@ impl Project {
             .features_supported
     }
 
+    fn fix(&self, path: &str, rule_categories: RuleCategories) -> String {
+        self.workspace
+            .fix_file(FixFileParams {
+                project_key: self.project_key,
+                path: BiomePath::new(path),
+                fix_file_mode: FixFileMode::SafeFixes,
+                should_format: false,
+                only: Vec::new(),
+                skip: Vec::new(),
+                enabled_rules: Vec::new(),
+                rule_categories,
+                suppression_reason: None,
+                inline_config: None,
+            })
+            .unwrap()
+            .code
+    }
+
     fn diagnostics(&self, path: &str) -> Vec<biome_diagnostics::serde::Diagnostic> {
         self.pull(path, None, Severity::Hint, false).diagnostics
     }
@@ -379,6 +399,32 @@ fn linter_switch_turns_plugin_rules_off() {
 }
 
 #[test]
+fn fix_file_applies_the_plugin_fixes() {
+    let mut guest = lint_guest("svcfix");
+    guest.set_suffix(b"[formatted]");
+    let project = project(&guest, &[("/project/a.svcfix", "abc\n")], entry()).unwrap();
+    project.open("/project/a.svcfix");
+    for (should_format, expected) in [(false, "fixed\n"), (true, "fixed\n[formatted]")] {
+        let result = project
+            .workspace
+            .fix_file(FixFileParams {
+                project_key: project.project_key,
+                path: BiomePath::new("/project/a.svcfix"),
+                fix_file_mode: FixFileMode::SafeFixes,
+                should_format,
+                only: Vec::new(),
+                skip: Vec::new(),
+                enabled_rules: Vec::new(),
+                rule_categories: RuleCategories::default(),
+                suppression_reason: None,
+                inline_config: None,
+            })
+            .unwrap();
+        assert_eq!(result.code, expected);
+    }
+}
+
+#[test]
 fn a_missing_module_fails_the_settings_update() {
     let fs_guest = plain_guest("svcmissing");
     let result = project(
@@ -403,6 +449,61 @@ fn a_wrong_checksum_fails_the_settings_update() {
         },
     );
     assert!(result.is_err());
+}
+
+#[test]
+fn changed_range_trims_the_common_prefix_and_suffix() {
+    use biome_rowan::{TextRange, TextSize};
+    let range = |start: u32, end: u32| TextRange::new(TextSize::from(start), TextSize::from(end));
+    assert_eq!(super::changed_range("abcdef", "abXYef"), range(2, 4));
+    assert_eq!(super::changed_range("abc", "abc"), range(3, 3));
+    assert_eq!(super::changed_range("abc", "abcd"), range(3, 3));
+    assert_eq!(super::changed_range("éa", "éb"), range(2, 3));
+    assert_eq!(super::changed_range("aa", "a"), range(1, 2));
+}
+
+fn lint_only() -> RuleCategories {
+    RuleCategoriesBuilder::default().with_lint().build()
+}
+
+#[test]
+fn fix_file_respects_the_global_linter_switch() {
+    let project = project_with(
+        &lint_guest("svcfixoff"),
+        &[("/project/a.svcfixoff", "abc\n")],
+        Configuration {
+            plugins: Some(Plugins(vec![PluginConfiguration::PathWithOptions(entry())])),
+            linter: Some(LinterConfiguration {
+                enabled: Some(false.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    project.open("/project/a.svcfixoff");
+    assert_eq!(project.fix("/project/a.svcfixoff", lint_only()), "abc\n");
+}
+
+#[test]
+fn fix_file_runs_assist_fixes_when_only_the_plugin_linter_is_off() {
+    let project = project(
+        &lint_guest("svcfixassist"),
+        &[("/project/a.svcfixassist", "abc\n")],
+        PluginWithOptions {
+            linter: Some(PluginToolSwitch {
+                enabled: Some(false),
+            }),
+            ..entry()
+        },
+    )
+    .unwrap();
+    project.open("/project/a.svcfixassist");
+    assert_eq!(project.fix("/project/a.svcfixassist", lint_only()), "abc\n");
+    assert_eq!(
+        project.fix("/project/a.svcfixassist", RuleCategories::default()),
+        "fixed\n"
+    );
 }
 
 #[test]
@@ -1669,6 +1770,49 @@ fn guest_fixes_become_code_suggestions() {
     assert!(!json.contains("codeSuggestion"), "{json}");
 }
 
+/// Editors get the actions of the guest diagnostics around the cursor.
+#[test]
+fn editors_get_the_guest_actions_around_the_cursor() {
+    use biome_rowan::{TextRange, TextSize};
+    let project = project(
+        &guest_with_actions("svcactions", "lint/style/noThing"),
+        &[("/project/a.svcactions", "abc\n")],
+        entry(),
+    )
+    .unwrap();
+    project.open("/project/a.svcactions");
+    let pull = |start: u32| {
+        project
+            .workspace
+            .pull_actions(crate::workspace::PullActionsParams {
+                project_key: project.project_key,
+                path: BiomePath::new("/project/a.svcactions"),
+                range: Some(TextRange::empty(TextSize::from(start))),
+                suppression_reason: None,
+                only: Vec::new(),
+                skip: Vec::new(),
+                enabled_rules: Vec::new(),
+                categories: RuleCategories::default(),
+                inline_config: None,
+                compute_actions: false,
+            })
+            .unwrap()
+            .actions
+    };
+    let actions = pull(0);
+    let kinds: Vec<_> = actions
+        .iter()
+        .map(|action| action.category.to_str().into_owned())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["quickfix.biome", "quickfix.suppressRule.inline.biome"]
+    );
+    let suggestion = actions[0].suggestion.as_ref().unwrap();
+    assert_eq!(suggestion.suggestion.new_string("abc\n"), "xbc\n");
+    assert!(pull(3).is_empty());
+}
+
 #[test]
 fn guest_action_kinds_map_to_biome_categories() {
     for (kind, expected) in [
@@ -1845,6 +1989,64 @@ fn additive_plugins_follow_their_formatter_switches() {
     .unwrap();
     project.open("/project/a.svcsw");
     assert_eq!(project.format("/project/a.svcsw").unwrap(), "abc\n[on]");
+}
+
+/// In safe mode, the unsafe fixes of the diagnostics that remain after
+/// `fix_all` are counted as skipped. Suppressions aren't fixes.
+#[test]
+fn unapplied_unsafe_fixes_are_counted() {
+    let range = |start, end| biome_plugin_types::ByteRange::new(start, end).unwrap();
+    let action = |kind: &str| {
+        biome_plugin_types::Action::new(
+            biome_plugin_types::ActionCategory::new(kind),
+            biome_plugin_types::Applicability::MaybeIncorrect,
+            vec![GuestSpan::plain("Use x.")],
+            vec![biome_plugin_types::TextEdit::new(range(0, 1), "x")],
+        )
+    };
+    let guest = guest_reporting(
+        "svcskipfix",
+        vec![
+            guest_diagnostic(GuestSeverity::Warning, "lint/style/noThing")
+                .with_range(range(0, 1))
+                .with_actions(vec![
+                    action("quickFix"),
+                    action("quickFix.suppressRule.inline"),
+                ]),
+            guest_diagnostic(GuestSeverity::Warning, "parse")
+                .with_range(range(0, 1))
+                .with_actions(vec![action("quickFix")]),
+            guest_diagnostic(GuestSeverity::Error, "assist/source/sort")
+                .with_range(range(0, 1))
+                .with_actions(vec![action("quickFix")]),
+        ],
+    );
+    let project = project(&guest, &[("/project/a.svcskipfix", "abc\n")], entry()).unwrap();
+    project.open("/project/a.svcskipfix");
+    let fix = |fix_file_mode| {
+        project
+            .workspace
+            .fix_file(FixFileParams {
+                project_key: project.project_key,
+                path: BiomePath::new("/project/a.svcskipfix"),
+                fix_file_mode,
+                should_format: false,
+                only: Vec::new(),
+                skip: Vec::new(),
+                enabled_rules: Vec::new(),
+                rule_categories: lint_only(),
+                suppression_reason: None,
+                inline_config: None,
+            })
+            .unwrap()
+    };
+    let safe = fix(FixFileMode::SafeFixes);
+    assert_eq!(safe.errors, 0);
+    assert_eq!(safe.skipped_suggested_fixes, 2);
+    assert_eq!(
+        fix(FixFileMode::SafeAndUnsafeFixes).skipped_suggested_fixes,
+        0
+    );
 }
 
 fn selectors(selectors: &[&str]) -> Vec<AnalyzerSelector> {
@@ -2340,6 +2542,38 @@ fn an_override_can_enable_the_only_additive_formatter() {
 }
 
 #[test]
+fn lint_only_guest_preserves_errors_when_no_fix_is_available() {
+    let mut guest = guest_reporting(
+        "svcmax",
+        vec![
+            guest_diagnostic(GuestSeverity::Error, "lint/style/noThing"),
+            guest_diagnostic(GuestSeverity::Error, "assist/source/sort"),
+        ],
+    );
+    guest.disable_fixes();
+    let path = "/project/a.svcmax";
+    let project = project(&guest, &[(path, "abc")], entry()).unwrap();
+    project.open(path);
+    let result = project
+        .workspace
+        .fix_file(FixFileParams {
+            project_key: project.project_key,
+            path: BiomePath::new(path),
+            fix_file_mode: FixFileMode::SafeFixes,
+            should_format: false,
+            only: vec![],
+            skip: vec![],
+            enabled_rules: vec![],
+            rule_categories: lint_only(),
+            suppression_reason: None,
+            inline_config: None,
+        })
+        .unwrap();
+    assert_eq!(result.code, "abc");
+    assert_eq!(result.errors, 1);
+}
+
+#[test]
 fn inline_formatter_options_reach_whole_file_and_range_calls() {
     let path = "/project/a.svcplain";
     let mut guest = keyed_guest("svcPlain", "svcplain");
@@ -2377,9 +2611,25 @@ fn inline_formatter_options_reach_whole_file_and_range_calls() {
             project_key: project.project_key,
             path: BiomePath::new(path),
             range: biome_rowan::TextRange::new(0.into(), 1.into()),
+            inline_config: inline_config.clone(),
+        })
+        .unwrap();
+    let fixed = project
+        .workspace
+        .fix_file(FixFileParams {
+            project_key: project.project_key,
+            path: BiomePath::new(path),
+            fix_file_mode: FixFileMode::SafeFixes,
+            should_format: true,
+            only: vec![],
+            skip: vec![],
+            enabled_rules: vec![],
+            rule_categories: lint_only(),
+            suppression_reason: None,
             inline_config,
         })
         .unwrap();
+    assert_eq!(fixed.code, whole.as_code());
     for output in [whole, range] {
         assert_eq!(
             output.as_code().lines().nth(1),
@@ -2449,4 +2699,87 @@ fn syntax_diagnostics_dropped_by_the_host_are_counted() {
     let result = project.pull(path, None, Severity::Hint, false);
     assert_eq!(result.diagnostics.len(), 1000);
     assert_eq!(result.skipped_diagnostics, 5);
+}
+
+#[test]
+fn fixes_count_remaining_syntax_errors() {
+    let guest = guest_reporting(
+        "svcmax",
+        vec![
+            guest_diagnostic(GuestSeverity::Error, "parse"),
+            GuestDiagnostic::new(
+                GuestSeverity::Error,
+                vec![GuestSpan::plain("Invalid syntax")],
+            ),
+        ],
+    );
+    let path = "/project/a.svcmax";
+    let project = project(&guest, &[(path, "abc")], entry()).unwrap();
+    project.open(path);
+    let result = project
+        .workspace
+        .fix_file(FixFileParams {
+            project_key: project.project_key,
+            path: BiomePath::new(path),
+            fix_file_mode: FixFileMode::SafeFixes,
+            should_format: false,
+            only: vec![],
+            skip: vec![],
+            enabled_rules: vec![],
+            rule_categories: RuleCategoriesBuilder::default()
+                .with_syntax()
+                .with_assist()
+                .build(),
+            suppression_reason: None,
+            inline_config: None,
+        })
+        .unwrap();
+    assert_eq!(result.errors, 2);
+}
+
+#[test]
+fn fix_file_counts_parse_errors_introduced_by_formatting() {
+    for (path, extension, input, suffix) in [
+        ("/project/file.ts", "ts", "const x = 1;\n", "const =\n"),
+        #[cfg(feature = "lang_md")]
+        (
+            "/project/file.md",
+            "md",
+            "# Title\n",
+            "\n~~~js\nconst =\n~~~\n",
+        ),
+    ] {
+        let guest = additive_guest("svctsafter", extension, suffix);
+        let project = project_with(
+            &guest,
+            &[(path, input)],
+            Configuration {
+                #[cfg(feature = "lang_md")]
+                markdown: Some(biome_configuration::MarkdownConfiguration {
+                    analyze_embeds: Some(true.into()),
+                    ..Default::default()
+                }),
+                ..plugins(&["./plugin.wasm"])
+            },
+        )
+        .unwrap();
+        project.open(path);
+        let result = project
+            .workspace
+            .fix_file(FixFileParams {
+                project_key: project.project_key,
+                path: BiomePath::new(path),
+                fix_file_mode: FixFileMode::SafeFixes,
+                should_format: true,
+                only: vec![],
+                skip: vec![],
+                enabled_rules: vec![],
+                rule_categories: RuleCategories::default(),
+                suppression_reason: None,
+                inline_config: None,
+            })
+            .unwrap();
+        assert!(result.code.contains("const ="));
+        assert!(result.errors > 0);
+    }
 }

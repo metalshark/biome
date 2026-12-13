@@ -80,6 +80,11 @@ impl TestGuest {
         guest
     }
 
+    /// Omits the optional fix operation from a lint guest.
+    pub fn disable_fixes(&mut self) {
+        self.statics.retain(|(name, _)| name != "fixed");
+    }
+
     /// Exports `get_config_issues`, which returns `issues` for every
     /// configuration.
     pub fn set_config_issues(&mut self, issues: &[ConfigIssue]) {
@@ -140,6 +145,14 @@ impl TestGuest {
             ));
         }
 
+        let fixes = if self.lint && layout.iter().any(|(name, ..)| *name == "fixed") {
+            r#"
+  (func (export "fix_all") (param i32) (result i32) (i32.const 1))
+  (func (export "get_fixed_text") (result i32) (call $static_fixed))
+"#
+        } else {
+            ""
+        };
         let lint = if layout.iter().any(|(name, ..)| *name == "syntax") {
             r#"
   (func (export "biome_plugin_version_1"))
@@ -154,8 +167,6 @@ impl TestGuest {
     (if (i32.eqz (global.get $len)) (then (return (i32.const 0))))
     (i32.const 1))
   (func (export "get_lint_diagnostics") (result i32) (call $static_analysis))
-  (func (export "fix_all") (param i32) (result i32) (i32.const 1))
-  (func (export "get_fixed_text") (result i32) (call $static_fixed))
   (func (export "debug_tree") (param i32) (result i32) (i32.const 1))
   (func (export "get_debug_text") (result i32) (call $static_debug))
 "#
@@ -308,7 +319,7 @@ impl TestGuest {
         (i32.store (i32.const {OUTPUT_LEN}) (i32.const -1))
         (drop (call $fd_write (i32.const 2) (i32.const {OUTPUT}) (i32.const 1) (i32.const {OUTPUT_WRITTEN})))))
     {append}
-{lint}{config_issues}{range})
+{lint}{fixes}{config_issues}{range})
 "#
         )
     }

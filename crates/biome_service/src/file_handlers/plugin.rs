@@ -40,8 +40,8 @@ use biome_plugin_loader::{
     OptionIssue, PluginDiagnostic, PluginLanguageSwitches, PluginToolSwitch, read_language_plugin,
 };
 use biome_plugin_types::{
-    Action, Advice, AnalysisCategory, ByteRange, GlobalKey, LanguageInfo, LintRequest, Span,
-    SpanStyle, Tag, TextEdit,
+    Action, Advice, AnalysisCategory, ByteRange, FixMode, GlobalKey, LanguageInfo, LintRequest,
+    Span, SpanStyle, Tag, TextEdit,
 };
 use biome_resolver::FsWithResolverProxy;
 use biome_rowan::{AstNode, NodeCache, SendNode, TextRange, TextSize};
@@ -50,9 +50,10 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::{Map, Value};
 
 use super::{
-    AnalyzerCapabilities, Capabilities, DebugCapabilities, DocumentFileSource, EditorCapabilities,
-    EnabledForPath, ExtensionHandler, FormatterCapabilities, LintParams, LintResults, ParseResult,
-    ParsedOrigin, ParserCapabilities, ProcessLint, SearchCapabilities, format_on_type_noop,
+    AnalyzerCapabilities, Capabilities, CodeActionsParams, DebugCapabilities, DocumentFileSource,
+    EditorCapabilities, EnabledForPath, ExtensionHandler, FixAllParams, FixFileMode,
+    FixedFileResult, FormatterCapabilities, LintParams, LintResults, ParseResult, ParsedOrigin,
+    ParserCapabilities, ProcessLint, SearchCapabilities, format_on_type_noop,
 };
 use crate::WorkspaceError;
 use crate::db::WorkspaceDb;
@@ -60,7 +61,7 @@ use crate::diagnostics::LanguagePluginError;
 use crate::settings::{
     FormatSettings, OverrideSettingPattern, Settings, SettingsWithEditor, check_feature_activity,
 };
-use crate::workspace::GetSyntaxTreeResult;
+use crate::workspace::{CodeAction, GetSyntaxTreeResult, PullActionsResult};
 
 /// The language plugins loaded for one set of settings.
 #[derive(Clone, Debug, Default)]
@@ -824,9 +825,9 @@ impl ExtensionHandler for PluginFileHandler {
             },
             analyzer: AnalyzerCapabilities {
                 lint: Some(lint),
-                code_actions: None,
+                code_actions: Some(code_actions),
                 rename: None,
-                fix_all: None,
+                fix_all: Some(fix_all),
                 update_snippets: None,
                 pull_diagnostics_and_actions: None,
             },
@@ -1412,6 +1413,77 @@ fn requested(
     }
 }
 
+/// Returns the actions of the guest's diagnostics around `params.range`, for
+/// editors. A failed analysis leaves the file without actions, because
+/// `lint` reports the failure.
+fn code_actions(params: CodeActionsParams) -> PullActionsResult {
+    let mut actions = Vec::new();
+    let settings = params.settings.as_ref();
+    let path = params.path.as_path();
+    let Some(plugin) = plugin_for(settings, &params.language, path) else {
+        return PullActionsResult { actions };
+    };
+    let categories = plugin.analysis_categories(
+        params.settings.effective_settings(),
+        path,
+        params.categories,
+        params.only,
+    );
+    if categories.is_empty() {
+        return PullActionsResult { actions };
+    }
+    let text = params
+        .parsed_source
+        .tree::<PluginRoot>(&params.workspace_db)
+        .text();
+    let ranges = params
+        .range
+        .and_then(|range| ByteRange::new(range.start().into(), range.end().into()));
+    let request = plugin
+        .lint_request(
+            categories.clone(),
+            params.only,
+            params.skip,
+            params.suppression_reason.clone(),
+        )
+        .with_actions(true)
+        .with_ranges(ranges.into_iter().collect());
+    let Ok(outcome) = plugin
+        .plugin
+        .lint(&guest_path(settings, path), &text, &request)
+    else {
+        return PullActionsResult { actions };
+    };
+    for diagnostic in outcome.analysis.diagnostics {
+        let near = |range: TextRange| {
+            params
+                .range
+                .is_none_or(|cursor| cursor.intersect(range).is_some())
+        };
+        if !requested(
+            &categories,
+            diagnostic.category.as_deref(),
+            diagnostic.severity,
+        ) || !diagnostic.range.map(text_range).is_none_or(near)
+        {
+            continue;
+        }
+        // The guest computes the edits with the diagnostics, so the actions
+        // are complete even when the editor resolves them later.
+        actions.extend(diagnostic.actions.iter().map(|action| {
+            let suggestion = code_suggestion(action, &text);
+            CodeAction {
+                category: action_category(&action.category.kind),
+                rule_name: None,
+                applicability: Some(suggestion.applicability),
+                suggestion: Some(suggestion),
+                offset: None,
+            }
+        }));
+    }
+    PullActionsResult { actions }
+}
+
 /// Maps the kind of a guest action, such as `quickFix` or
 /// `source.fixAll.myRule`, to Biome's category of code actions, which appends
 /// `.biome` to the kind it reports to editors.
@@ -1456,6 +1528,143 @@ fn code_suggestion(action: &Action, text: &str) -> CodeSuggestion {
         suggestion: diff_of_edits(text, &action.edits),
         labels: Vec::new(),
     }
+}
+
+fn fix_all(params: FixAllParams) -> Result<Option<FixedFileResult>, WorkspaceError> {
+    let source = params.document_file_source;
+    let settings = params.settings.as_ref();
+    let plugin = plugin_for(settings, &source, params.biome_path.as_path())
+        .ok_or_else(|| missing_plugin(&source, params.biome_path))?;
+    let text = params
+        .parsed_source
+        .tree::<PluginRoot>(&params.workspace_db)
+        .text();
+    let mut categories = plugin.analysis_categories(
+        params.settings.effective_settings(),
+        params.biome_path.as_path(),
+        params.rule_categories,
+        params.only,
+    );
+    let count_syntax = params.collect_final_diagnostics && params.rule_categories.is_syntax();
+    let can_fix = plugin.plugin.plugin().shape().capabilities.fix_all;
+    if categories.is_empty() || (!can_fix && !params.collect_final_diagnostics) {
+        return Ok(Some(FixedFileResult {
+            root: send_root(&text),
+            skipped_suggested_fixes: 0,
+            actions: Vec::new(),
+            errors: if count_syntax {
+                params.parsed_source.diagnostics(&params.workspace_db).len()
+            } else {
+                0
+            },
+        }));
+    }
+    if count_syntax {
+        categories.push(AnalysisCategory::Syntax);
+    }
+    let mode = match params.fix_file_mode {
+        FixFileMode::SafeFixes => FixMode::Safe,
+        FixFileMode::SafeAndUnsafeFixes => FixMode::SafeAndUnsafe,
+        FixFileMode::ApplySuppressions => FixMode::Suppressions,
+    };
+    // In safe mode, the remaining diagnostics carry their actions, so that the
+    // unsafe fixes left unapplied can be counted.
+    let request = plugin
+        .lint_request(
+            categories,
+            params.only,
+            params.skip,
+            params.suppression_reason.clone(),
+        )
+        .with_fix_mode(mode)
+        .with_actions(mode == FixMode::Safe);
+    let path = guest_path(settings, params.biome_path.as_path());
+    let outcome = if can_fix {
+        plugin.plugin.fix_all(&path, &text, &request)
+    } else {
+        plugin
+            .plugin
+            .lint(&path, &text, &request)
+            .map(|result| biome_plugin_host::FixAllOutcome {
+                text: None,
+                analysis: result.analysis,
+            })
+    }
+    .map_err(|error| plugin.error(error))?;
+    let mut errors = 0;
+    let mut skipped_suggested_fixes = 0;
+    for diagnostic in &outcome.analysis.diagnostics {
+        if severity(diagnostic.severity) >= Severity::Error
+            && (diagnostic.category.as_deref() == Some("parse")
+                || (diagnostic.category.is_none()
+                    && count_syntax
+                    && !request.categories.contains(&AnalysisCategory::Lint)))
+        {
+            errors += usize::from(count_syntax);
+            continue;
+        }
+        if !requested(
+            &request.categories,
+            diagnostic.category.as_deref(),
+            diagnostic.severity,
+        ) {
+            continue;
+        }
+        errors += usize::from(severity(diagnostic.severity) >= Severity::Error);
+        if mode == FixMode::Safe {
+            skipped_suggested_fixes += diagnostic
+                .actions
+                .iter()
+                .filter(|action| {
+                    action.applicability == biome_plugin_types::Applicability::MaybeIncorrect
+                        && matches!(
+                            action_category(&action.category.kind),
+                            ActionCategory::QuickFix(_)
+                        )
+                })
+                .count();
+        }
+    }
+    let (root, actions) = match outcome.text {
+        Some(fixed) => {
+            // The plugin doesn't say which fixes it applied, so the result
+            // has one action covering the changed text.
+            let action = crate::workspace::FixAction {
+                rule_name: None,
+                range: changed_range(&text, &fixed),
+            };
+            (send_root(&fixed), vec![action])
+        }
+        None => (send_root(&text), Vec::new()),
+    };
+    Ok(Some(FixedFileResult {
+        root,
+        skipped_suggested_fixes: u32::try_from(skipped_suggested_fixes).unwrap_or(u32::MAX),
+        actions,
+        errors,
+    }))
+}
+
+/// Returns the range of `old` that differs from `new`, trimmed of their
+/// common prefix and suffix on character boundaries.
+fn changed_range(old: &str, new: &str) -> TextRange {
+    let prefix = old
+        .char_indices()
+        .zip(new.chars())
+        .find(|((_, old), new)| old != new)
+        .map_or(old.len().min(new.len()), |((index, _), _)| index);
+    let suffix = old[prefix..]
+        .chars()
+        .rev()
+        .zip(new[prefix..].chars().rev())
+        .take_while(|(old, new)| old == new)
+        .map(|(old, _)| old.len_utf8())
+        .sum::<usize>();
+    let end = old.len() - suffix;
+    TextRange::new(
+        TextSize::from(prefix as u32),
+        TextSize::from(end.max(prefix) as u32),
+    )
 }
 
 fn text_range(range: ByteRange) -> TextRange {
