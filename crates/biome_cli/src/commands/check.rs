@@ -52,6 +52,7 @@ pub(crate) struct CheckCommandPayload {
     pub(crate) profile_type_inference: bool,
 }
 
+#[cfg_attr(test, derive(Default))]
 struct CheckExecution {
     /// The type of fixes that should be applied when analyzing a file.
     ///
@@ -80,6 +81,14 @@ struct CheckExecution {
 
     /// Profiler for type inference
     type_inference_profile: Option<TypeInferenceProfilerGuard>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_execution(write: bool) -> impl Execution {
+    CheckExecution {
+        fix_file_mode: write.then_some(FixFileMode::SafeFixes),
+        ..Default::default()
+    }
 }
 
 impl Execution for CheckExecution {
