@@ -83,8 +83,6 @@ use biome_js_syntax::AnyJsRoot;
 use biome_json_parser::JsonParserOptions;
 #[cfg(feature = "lang_css")]
 use biome_languages::CssFileSource;
-#[cfg(feature = "lang_html")]
-use biome_languages::HtmlFileSource;
 #[cfg(feature = "lang_js")]
 use biome_languages::JsFileSource;
 #[cfg(feature = "lang_js")]
@@ -911,23 +909,6 @@ impl WorkspaceServerWithDb<'_> {
         }
     }
 
-    #[cfg(all(feature = "lang_js", feature = "lang_html"))]
-    fn virtual_full_html_source(source: DocumentFileSource) -> DocumentFileSource {
-        let DocumentFileSource::Js(js) = source else {
-            return source;
-        };
-        let embedding_kind = js.as_embedding_kind();
-        if embedding_kind.is_astro() {
-            HtmlFileSource::astro().into()
-        } else if embedding_kind.is_vue() {
-            HtmlFileSource::vue().into()
-        } else if embedding_kind.is_svelte() {
-            HtmlFileSource::svelte().into()
-        } else {
-            source
-        }
-    }
-
     /// Starts the watcher.
     ///
     /// This method will not return until the watcher stops.
@@ -1079,27 +1060,12 @@ impl WorkspaceServerWithDb<'_> {
         .ok_or_else(WorkspaceError::no_project)?;
         let effective_settings = query.effective_settings(&settings);
 
-        let html_ish_supported = effective_settings.experimental_full_html_support_enabled();
-        let path_source = if html_ish_supported {
-            self.file_source_from_path(&path, true)
-        } else {
-            default_path_source
-        };
+        let path_source = default_path_source;
 
         #[cfg_attr(not(feature = "lang_js"), expect(unused_mut))]
         let mut source = if let Some(document_file_source) = document_file_source {
-            #[cfg(all(feature = "lang_js", feature = "lang_html"))]
-            let document_file_source =
-                if html_ish_supported && self.is_virtual_document(&biome_path) {
-                    Self::virtual_full_html_source(document_file_source)
-                } else {
-                    document_file_source
-                };
-
-            // LSP language ids cannot encode path-specific variants like
-            // `.svelte.ts` / `.svelte.js` or `.mdx`, and HTML full support can
-            // also upgrade JS-like hints to HTML. Prefer the path-derived source
-            // only when it carries richer semantics than the editor-provided hint.
+            // The editor language ID can omit path-specific variants such as
+            // .svelte.ts and .mdx. The parser applies reloadable settings.
             if Self::should_prefer_path_source(document_file_source, path_source) {
                 path_source
             } else {
@@ -3618,6 +3584,11 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             *stylesheet = normalize_path(&base.join(stylesheet.as_str())).into_string();
         }
 
+        #[cfg(feature = "lang_html")]
+        if configuration.html.is_none() {
+            settings.experimental_full_html_support = None;
+            settings.languages.html = Default::default();
+        }
         settings.merge_with_configuration(
             configuration,
             workspace_directory.clone(),

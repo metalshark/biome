@@ -106,6 +106,28 @@ impl ParseDb for WorkspaceDb {
             self.source_from_index(source.file_source_index(self))
                 .unwrap_or_default(),
         );
+        // Resolve the component mode here so a settings change also affects
+        // open documents, including untitled buffers without an extension.
+        #[cfg(all(feature = "lang_js", feature = "lang_html"))]
+        let file_source = if let DocumentFileSource::Js(js) = file_source {
+            use biome_languages::HtmlFileSource;
+            let kind = js.as_embedding_kind();
+            if (kind.is_vue() || kind.is_astro() || kind.is_svelte_component())
+                && effective_settings.experimental_full_html_support_enabled()
+            {
+                if kind.is_vue() {
+                    HtmlFileSource::vue().into()
+                } else if kind.is_astro() {
+                    HtmlFileSource::astro().into()
+                } else {
+                    HtmlFileSource::svelte().into()
+                }
+            } else {
+                file_source
+            }
+        } else {
+            file_source
+        };
         let Some(parse) = features
             .get_deprecated_capabilities(file_source)
             .parser
