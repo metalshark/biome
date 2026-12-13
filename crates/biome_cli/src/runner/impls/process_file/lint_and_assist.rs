@@ -8,7 +8,7 @@ use crate::runner::process_file::{
 };
 use biome_analyze::RuleCategoriesBuilder;
 use biome_console::{ConsoleExt, markup};
-use biome_diagnostics::{Diagnostic, DiagnosticExt, Error, PrintDiagnostic, Severity};
+use biome_diagnostics::{Diagnostic, DiagnosticExt, PrintDiagnostic, Severity};
 use biome_service::WorkspaceError;
 use biome_service::workspace::{
     FeaturesSupported, FileContent, FileFeaturesResult, IgnoreKind, ProcessFileParams,
@@ -93,35 +93,7 @@ impl ProcessFile for LintAssistProcessFile {
             return Ok(FileStatus::Ignored);
         }
 
-        let output = result.output;
-        let no_diagnostics = result.diagnostics.is_empty() && result.skipped_diagnostics == 0;
-
-        if !no_diagnostics {
-            let diagnostics: Vec<Error> = result.diagnostics.into_iter().map(Error::from).collect();
-            let content = if diagnostics.is_empty() {
-                String::new()
-            } else if let Some(output) = &output {
-                output.clone()
-            } else {
-                workspace_file.input()?
-            };
-
-            ctx.push_message(Message::Diagnostics {
-                file_path: workspace_file.path.to_string(),
-                content,
-                diagnostics,
-                skipped_diagnostics: result.skipped_diagnostics as u32,
-                errors: result.errors,
-                warnings: result.warnings,
-                infos: result.infos,
-            });
-        }
-
-        if let Some(output) = output {
-            Ok(FileStatus::Changed(workspace_file.write_to_disk(output)?))
-        } else {
-            Ok(FileStatus::Unchanged)
-        }
+        workspace_file.finish_processing(ctx, result)
     }
 
     fn process_std_in(payload: ProcessStdinFilePayload) -> Result<(), CliDiagnostic> {

@@ -4,10 +4,10 @@ use crate::runner::diagnostics::{ResultExt, SkippedDiagnostic};
 use crate::runner::execution::AnalyzerSelectors;
 use crate::runner::impls::process_file::lint_and_assist::LintAssistProcessFile;
 use crate::runner::process_file::{
-    DiffKind, FileStatus, Message, ProcessFile, ProcessStdinFilePayload, WorkspaceFile,
+    FileStatus, Message, ProcessFile, ProcessStdinFilePayload, WorkspaceFile,
 };
 use biome_analyze::RuleCategoriesBuilder;
-use biome_diagnostics::{DiagnosticExt, Error, Severity};
+use biome_diagnostics::{DiagnosticExt, Severity};
 use biome_service::workspace::{FeaturesSupported, FileContent, ProcessFileParams};
 use tracing::info;
 
@@ -76,62 +76,7 @@ impl ProcessFile for CheckProcessFile {
             return Ok(FileStatus::Unchanged);
         }
 
-        let output = result.output;
-        if !result.diagnostics.is_empty() || result.skipped_diagnostics > 0 {
-            let content = if result.diagnostics.is_empty() {
-                String::new()
-            } else if fix_file_mode.is_some()
-                && let Some(output) = &output
-            {
-                output.clone()
-            } else {
-                workspace_file.input()?
-            };
-            ctx.push_message(Message::Diagnostics {
-                file_path: workspace_file.path.to_string(),
-                content,
-                diagnostics: result.diagnostics.into_iter().map(Error::from).collect(),
-                skipped_diagnostics: result.skipped_diagnostics as u32,
-                errors: result.errors,
-                warnings: result.warnings,
-                infos: result.infos,
-            });
-        }
-
-        if result.format_with_errors_disabled {
-            ctx.push_message(Message::from(
-                biome_service::WorkspaceError::format_with_errors_disabled()
-                    .with_file_path(workspace_file.path.to_string()),
-            ));
-            if let Some(output) = output {
-                if execution.requires_write_access() {
-                    workspace_file.write_to_disk(output)?;
-                } else {
-                    ctx.push_message(Message::Diff {
-                        file_name: workspace_file.path.to_string(),
-                        old: workspace_file.input()?,
-                        new: output,
-                        diff_kind: DiffKind::Format,
-                    });
-                }
-            }
-            return Ok(FileStatus::Message(Message::Failure));
-        }
-
-        if let Some(output) = output {
-            if execution.requires_write_access() {
-                Ok(FileStatus::Changed(workspace_file.write_to_disk(output)?))
-            } else {
-                Ok(FileStatus::Message(Message::Diff {
-                    file_name: workspace_file.path.to_string(),
-                    old: workspace_file.input()?,
-                    new: output,
-                    diff_kind: DiffKind::Format,
-                }))
-            }
-        } else {
-            Ok(FileStatus::Unchanged)
-        }
+        workspace_file.finish_processing(ctx, result)
     }
 
     fn process_std_in(payload: ProcessStdinFilePayload) -> Result<(), CliDiagnostic> {

@@ -159,7 +159,8 @@ pub trait Crawler<Output> {
 }
 
 pub trait CrawlerContext: TraversalContext {
-    fn increment_changed(&self, path: &BiomePath, changed_file: ChangedFile);
+    fn synchronize_workspace(&self) -> bool;
+    fn increment_changed(&self, path: &BiomePath, changed_file: Option<ChangedFile>);
     fn increment_unchanged(&self);
     fn increment_matches(&self, num_matches: usize);
     fn increment_skipped(&self);
@@ -212,8 +213,12 @@ where
     H: Handler,
     P: ProcessFile,
 {
-    fn increment_changed(&self, path: &BiomePath, changed_file: ChangedFile) {
-        if self.synchronize_workspace {
+    fn synchronize_workspace(&self) -> bool {
+        self.synchronize_workspace
+    }
+
+    fn increment_changed(&self, path: &BiomePath, changed_file: Option<ChangedFile>) {
+        if let Some(changed_file) = changed_file {
             self.changed_files.lock().unwrap().push(changed_file);
         }
         self.written_paths.pin().insert(path.clone());
