@@ -93,7 +93,7 @@ impl TestGuest {
         self.add("suffix", suffix);
     }
 
-    /// Exports `format_range`, which fails with the error text `bad input`,
+    /// Exports `format_range`, which echoes options for `?` and otherwise fails,
     /// so tests can tell whether a range was formatted. The plugin info must
     /// also set `supportsRangeFormatting`.
     pub fn set_range_formatting(&mut self) {
@@ -185,9 +185,14 @@ impl TestGuest {
             ),
         };
         let range = if self.range {
-            r#"  (func (export "format_range") (param i32 i32 i32) (result i32) (i32.const 2))"#
+            format!(
+                r#"  (func (export "format_range") (param i32 i32 i32) (result i32)
+    (if (i32.eq (i32.load8_u (i32.const {SHARED})) (i32.const 63))
+      (then (return (call $format (local.get 0)))))
+    (i32.const 2))"#
+            )
         } else {
-            ""
+            String::new()
         };
         let config_issues = if layout.iter().any(|(name, ..)| *name == "config_issues") {
             r#"  (func (export "get_config_issues") (param i32) (result i32) (call $static_config_issues))"#
@@ -267,7 +272,7 @@ impl TestGuest {
   (func (export "get_error_text") (result i32) (call $static_error))
   (func (export "get_formatted_text") (result i32)
     (call $copy (i32.const {OUTPUT}) (global.get $out_len)))
-  (func (export "format") (param i32) (result i32)
+  (func $format (export "format") (param i32) (result i32)
     (local $first i32)
     (local $n i32)
     (local $override_len i32)

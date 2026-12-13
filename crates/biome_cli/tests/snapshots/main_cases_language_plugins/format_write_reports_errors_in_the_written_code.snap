@@ -1,0 +1,56 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome format --write '<TEMP_DIR>/format_write_reports_errors_in_the_written_code/a.json'
+```
+
+## `biome.json`
+
+```json
+{ "plugins": ["./additive.wasm"] }
+```
+
+## `a.json`
+
+```json
+{ "a": 1 }
+// a
+
+```
+
+# Termination Message
+
+```block
+format ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Some errors were emitted while running checks.
+  
+
+
+```
+
+# Emitted Messages
+
+```block
+a.json:2:1 parse ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × End of file expected
+  
+    1 │ { "a": 1 }
+  > 2 │ // a
+      │ ^^^^
+    3 │ 
+  
+  i Use an array for a sequence of values: `[1, 2]`
+  
+
+```
+
+```block
+Formatted 1 file in <TIME>. Fixed 1 file.
+Found 1 error.
+```

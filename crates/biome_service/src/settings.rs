@@ -232,6 +232,10 @@ impl Settings {
     pub(crate) fn with_inline_configuration(&self, configuration: Configuration) -> Self {
         let mut settings = self.clone();
         let workspace_directory = self.source_path();
+        #[cfg(feature = "language_plugin")]
+        {
+            settings.language_plugins.inline_formatter = configuration.formatter.is_some();
+        }
 
         // TODO handle error
         let _ = settings.merge_with_configuration(configuration, workspace_directory, vec![]);

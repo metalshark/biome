@@ -55,16 +55,41 @@ use crate::workspace::GetSyntaxTreeResult;
 /// The language plugins loaded for one set of settings.
 #[derive(Clone, Debug, Default)]
 pub struct LanguagePlugins {
+    /// The languages that claim files, then the languages of additive plugins
+    /// for the files no other language claims.
     languages: Arc<[LanguagePlugin]>,
+    /// The additive plugins, in the order of their entries, each with every
+    /// file it matches.
+    additive: Arc<[LanguagePlugin]>,
+    pub(crate) inline_formatter: bool,
+}
+
+#[cfg(feature = "lang_js")]
+fn is_component_path(path: &Utf8Path) -> bool {
+    #[cfg(feature = "lang_html")]
+    return biome_languages::HtmlFileSource::try_from(path)
+        .is_ok_and(|source| source.supports_components());
+    #[cfg(not(feature = "lang_html"))]
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("astro"))
+}
+
+#[cfg_attr(not(feature = "lang_js"), expect(unused_variables))]
+fn is_script_only_component(path: &Utf8Path, source: DocumentFileSource) -> bool {
+    #[cfg(feature = "lang_js")]
+    return source.is_javascript_like() && is_component_path(path);
+    #[cfg(not(feature = "lang_js"))]
+    false
 }
 
 impl LanguagePlugins {
     /// Global detection includes claims from other projects. Prefer local
-    /// exact names, then extensions.
+    /// exact names, then extensions, then additive fallbacks.
     fn resolve(&self, path: &Utf8Path) -> Option<&LanguagePlugin> {
         let name = path.file_name()?;
         self.languages
             .iter()
+            .take_while(|plugin| !plugin.additive)
             .find(|plugin| plugin.language.claims_file_name(name))
             .or_else(|| self.languages.iter().find(|plugin| plugin.claims(path)))
     }
@@ -75,6 +100,13 @@ impl LanguagePlugins {
 struct LanguagePlugin {
     plugin: ConfiguredPlugin,
     origin: Utf8PathBuf,
+    /// The position of the plugin's entry among the language plugin entries.
+    order: usize,
+    /// Whether the plugin formats the files it matches after their language,
+    /// instead of claiming them.
+    additive: bool,
+    /// The language and every file the plugin matches. The registry may hold
+    /// fewer claims, see [`load_language_plugins`].
     language: PluginLanguageEntry,
     /// The switches of the plugin's entry, or of its language in the entry,
     /// unset when the configuration leaves them out.
@@ -143,35 +175,91 @@ pub(crate) fn load_language_plugins(
             None,
         ));
     }
-    for entry in settings
+    let mut additive: Vec<LanguagePlugin> = Vec::new();
+    for (order, entry) in settings
         .plugins
         .iter()
         .filter(|entry| entry.is_language_plugin())
+        .enumerate()
     {
         match load_one(
             fs,
             base_path,
             entry,
             &settings.formatter,
-            loaded.iter(),
+            order,
+            loaded.iter().chain(&additive),
             &mut diagnostics,
         ) {
             Ok(languages) => {
-                loaded.extend(languages);
+                if languages.first().is_some_and(|plugin| plugin.additive) {
+                    additive.extend(languages);
+                } else {
+                    loaded.extend(languages);
+                }
             }
             Err(diagnostic) => diagnostics.push(diagnostic),
         }
     }
 
+    // Keep disabled claims so a path override can enable a formatter.
+    // Prefer an enabled fallback when multiple plugins claim the same file.
+    let mut fallbacks = Vec::new();
+    for plugin in additive
+        .iter()
+        .filter(|p| p.formatter != Some(false))
+        .chain(additive.iter().filter(|p| p.formatter == Some(false)))
+    {
+        let unclaimed = |claimed: &dyn Fn(&PluginLanguageEntry) -> bool| {
+            !loaded
+                .iter()
+                .chain(&fallbacks)
+                .any(|other| claimed(&other.language))
+        };
+        let language = PluginLanguageEntry {
+            extensions: plugin
+                .language
+                .extensions
+                .iter()
+                .filter(|extension| unclaimed(&|other| other.claims_extension(extension)))
+                .cloned()
+                .collect(),
+            file_names: plugin
+                .language
+                .file_names
+                .iter()
+                .filter(|name| unclaimed(&|other| other.claims_file_name(name)))
+                .cloned()
+                .collect(),
+            key: plugin.language.key.clone(),
+            display_name: plugin.language.display_name.clone(),
+        };
+        if language.extensions.is_empty() && language.file_names.is_empty() {
+            continue;
+        }
+        if let Err(error) = biome_languages::plugin::register(language.clone()) {
+            diagnostics.push(load_failure(&plugin.origin, &error.to_string()));
+            continue;
+        }
+        fallbacks.push(LanguagePlugin {
+            language,
+            ..plugin.clone()
+        });
+    }
+    // Languages that claim files come before additive fallbacks, so that
+    // `resolve` prefers them when the process-wide detection is stale.
+    loaded.extend(fallbacks);
     (
         LanguagePlugins {
             languages: loaded.into(),
+            additive: additive.into(),
+            inline_formatter: false,
         },
         diagnostics,
     )
 }
 
-/// Loads one language plugin and
+/// Loads one language plugin, the `order`th language plugin entry, and
 /// registers its languages, returning them with the main language first. The
 /// problems the plugin finds in its options go to `reported`; one of error
 /// severity also fails the load.
@@ -180,6 +268,7 @@ fn load_one<'a>(
     base_path: &Utf8Path,
     entry: &biome_plugin_loader::PluginConfiguration,
     format: &FormatSettings,
+    order: usize,
     known: impl Iterator<Item = &'a LanguagePlugin> + Clone,
     reported: &mut Vec<PluginDiagnostic>,
 ) -> Result<Vec<LanguagePlugin>, PluginDiagnostic> {
@@ -281,9 +370,9 @@ fn load_one<'a>(
         ),
     };
     let matching = configured.file_matching();
-    if matching.additive {
-        return Err(fail("additive formatting is unsupported".to_string()));
-    }
+    // An additive plugin claims no files, so its further languages, which
+    // only divide claims, don't apply.
+    let further = if matching.additive { &[][..] } else { further };
     let languages = split_claims(
         &main_key,
         main_name,
@@ -343,11 +432,24 @@ fn load_one<'a>(
     };
     let mut loaded = Vec::with_capacity(languages.len());
     for language in languages {
-        biome_languages::plugin::register(language.clone())
-            .map_err(|error| fail(error.to_string()))?;
+        // An additive plugin's language claims only the files no other
+        // language plugin claims, known once every entry is loaded.
+        let registered = if matching.additive {
+            PluginLanguageEntry {
+                extensions: Vec::new(),
+                file_names: Vec::new(),
+                key: language.key.clone(),
+                display_name: language.display_name.clone(),
+            }
+        } else {
+            language.clone()
+        };
+        biome_languages::plugin::register(registered).map_err(|error| fail(error.to_string()))?;
         let key = language.key.as_str();
         loaded.push(LanguagePlugin {
             origin: path.clone(),
+            order,
+            additive: matching.additive,
             formatter: switch(key, |switches| switches.formatter),
             language,
             plugin: configured.clone(),
@@ -502,7 +604,11 @@ fn override_config(
     settings: &Settings,
     path: &Utf8Path,
 ) -> Map<String, Value> {
-    let mut format = FormatSettings::default();
+    let mut format = if settings.language_plugins.inline_formatter {
+        settings.formatter.clone()
+    } else {
+        FormatSettings::default()
+    };
     for pattern in settings
         .override_settings
         .patterns
@@ -663,6 +769,7 @@ fn parse(
 ) -> ParseResult {
     let mut diagnostics = Vec::new();
     if let Some(plugin) = plugin_for(settings.as_ref(), &file_source, path.as_path())
+        && !plugin.additive
         && {
             let capabilities = plugin.plugin.plugin().shape().capabilities;
             capabilities.lint || capabilities.syntax_diagnostics
@@ -719,32 +826,120 @@ fn format(
     let plugin = plugin_for(settings.as_ref(), source, path.as_path())
         .ok_or_else(|| missing_plugin(source, path))?;
     let text = parse.tree::<PluginRoot>(&workspace_db).text();
-    format_text(plugin, settings.as_ref(), path.as_path(), text).map(printed)
+    format_text(plugin, settings.effective_settings(), path.as_path(), text).map(printed)
 }
 
 /// Formats the whole `text` of a file whose language is the one of `plugin`.
+/// As in dprint, the plugins that format a file run in the order of their
+/// entries, each on the output of the one before.
 fn format_text(
     plugin: &LanguagePlugin,
     settings: &Settings,
     path: &Utf8Path,
     text: String,
 ) -> Result<String, WorkspaceError> {
-    if !formatter_on(settings, path, Some(plugin)) {
-        return Ok(text);
+    let additive = &settings.language_plugins.additive;
+    let (before, after) =
+        additive.split_at(additive.partition_point(|item| item.order < plugin.order));
+    let plugins = before
+        .iter()
+        .chain([plugin])
+        .chain(after.iter().filter(|item| item.order != plugin.order));
+    Ok(format_with(plugins, settings, path, &text)?.unwrap_or(text))
+}
+
+/// Formats `text` with each of `plugins` in turn. Returns `None` when none
+/// of them changes it.
+fn format_with<'a>(
+    plugins: impl IntoIterator<Item = &'a LanguagePlugin>,
+    settings: &Settings,
+    path: &Utf8Path,
+    text: &str,
+) -> Result<Option<String>, WorkspaceError> {
+    let mut plugins = plugins
+        .into_iter()
+        .filter(|plugin| {
+            (!plugin.additive || plugin.claims(path)) && formatter_on(settings, path, Some(plugin))
+        })
+        .peekable();
+    if plugins.peek().is_none() {
+        return Ok(None);
     }
-    let outcome = plugin
-        .plugin
-        .format_with_overrides(
-            &guest_path(settings, path),
-            &text,
-            None,
-            &override_config(plugin, settings, path),
-        )
-        .map_err(|error| plugin.error(error))?;
-    Ok(match outcome {
-        FormatOutcome::Unchanged => text,
-        FormatOutcome::Changed(formatted) => formatted,
-    })
+    let guest_path = guest_path(settings, path);
+    let mut formatted = None;
+    for plugin in plugins {
+        let current = formatted.as_deref().unwrap_or(text);
+        let outcome = plugin
+            .plugin
+            .format_with_overrides(
+                &guest_path,
+                current,
+                None,
+                &override_config(plugin, settings, path),
+            )
+            .map_err(|error| plugin.error(error))?;
+        if let FormatOutcome::Changed(text) = outcome {
+            formatted = Some(text);
+        }
+    }
+    Ok(formatted)
+}
+
+/// Whether an additive plugin formats the file at `path`, so that the file is
+/// formatted even when the formatter of its language is off.
+pub(crate) fn additive_formats(
+    settings: &Settings,
+    path: &Utf8Path,
+    file_source: DocumentFileSource,
+) -> bool {
+    !settings.language_plugins.additive.is_empty()
+        && !is_script_only_component(path, file_source)
+        && settings
+            .language_plugins
+            .additive
+            .iter()
+            .any(|plugin| plugin.claims(path) && formatter_on(settings, path, Some(plugin)))
+}
+
+/// Whether only additive plugins format the file at `path`: they format it,
+/// and its language, or the plugin of its language, has the formatter off.
+pub(crate) fn only_additive_plugins_format(
+    capabilities: &Capabilities,
+    settings: &SettingsWithEditor,
+    path: &Utf8Path,
+    file_source: DocumentFileSource,
+) -> bool {
+    additive_formats(settings.as_ref(), path, file_source)
+        && capabilities
+            .enabled_for_path
+            .formatter
+            .is_some_and(|enabled| !enabled(path, settings))
+}
+
+/// Formats `code`, the output of Biome's formatter for the file at `path`,
+/// with the additive plugins that match the file. Returns `None` when the
+/// code stays as it is.
+pub(crate) fn format_after_builtin(
+    settings: &Settings,
+    path: &Utf8Path,
+    file_source: DocumentFileSource,
+    code: &str,
+) -> Result<Option<String>, WorkspaceError> {
+    if settings.language_plugins.additive.is_empty()
+        // A file of a plugin language gets them from its plugin.
+        || matches!(file_source, DocumentFileSource::Plugin(_))
+        // The formatter output is only the script part of the file, a
+        // fragment the plugins would misread.
+        || is_script_only_component(path, file_source)
+    {
+        return Ok(None);
+    }
+    format_with(
+        settings.language_plugins.additive.iter(),
+        settings,
+        path,
+        code,
+    )
 }
 
 fn format_range(
@@ -763,15 +958,17 @@ fn format_range(
     {
         // A plugin that can't format a range formats the whole file, as
         // `format` does.
-        return format_text(plugin, settings.as_ref(), path.as_path(), text).map(printed);
+        return format_text(plugin, settings.effective_settings(), path.as_path(), text)
+            .map(printed);
     }
+    // Additive plugins format whole files only, so they don't run on a range.
     let outcome = plugin
         .plugin
         .format_with_overrides(
             &guest_path(settings.as_ref(), path.as_path()),
             &text,
             Some((u32::from(range.start()), u32::from(range.end()))),
-            &override_config(plugin, settings.as_ref(), path.as_path()),
+            &override_config(plugin, settings.effective_settings(), path.as_path()),
         )
         .map_err(|error| plugin.error(error))?;
     Ok(printed(match outcome {

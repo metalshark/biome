@@ -1,0 +1,32 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome format --write '<TEMP_DIR>/additive_plugins_format_when_biome_formatter_is_off/a.jsonc'
+```
+
+## `biome.json`
+
+```json
+{
+  "formatter": { "enabled": false },
+  "plugins": [{ "path": "./additive.wasm", "formatter": { "enabled": true } }]
+}
+```
+
+## `a.jsonc`
+
+```jsonc
+{ "a":1 }
+// a
+
+```
+
+# Emitted Messages
+
+```block
+Formatted 1 file in <TIME>. Fixed 1 file.
+```

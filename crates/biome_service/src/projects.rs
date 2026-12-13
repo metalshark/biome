@@ -280,7 +280,7 @@ pub trait ProjectDb: biome_db::Db {
         let mut file_features = FeaturesSupported::default()
             .with_capabilities(capabilities)
             .with_not_requested_features(denied_features)
-            .with_settings_and_language(handle, path, capabilities);
+            .with_settings_and_language(handle, path, language, capabilities);
 
         if settings.ignore_unknown_enabled() && language == DocumentFileSource::Unknown {
             file_features.ignore_not_supported();

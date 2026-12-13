@@ -1879,17 +1879,14 @@ impl WorkspaceServerWithDb<'_> {
 
     fn format_file_state(
         &self,
-        project_key: ProjectKey,
+        settings: &SettingsWithEditor,
         path: &BiomePath,
         state: &ProcessFileState,
         respect_format_with_errors: bool,
-    ) -> Result<Option<String>, WorkspaceError> {
-        let (_, settings, query_context) = self
-            .project_get_settings_query(&state.db, project_key, path, None)
-            .ok_or_else(WorkspaceError::no_project)?;
+    ) -> Result<Option<(String, bool)>, WorkspaceError> {
         if respect_format_with_errors
-            && !query_context
-                .effective_settings(&settings)
+            && !settings
+                .effective_settings()
                 .format_with_errors_enabled_for_this_file_path(path.as_path())
             && state.has_errors_for_formatting()
         {
@@ -1900,15 +1897,32 @@ impl WorkspaceServerWithDb<'_> {
             .formatter
             .format
             .ok_or_else(self.build_capability_error(path))?;
-        let settings =
-            self.settings_handle_with_query(&settings, EditorFeatures::default(), query_context);
+        #[cfg(feature = "language_plugin")]
+        // A plugin language file is formatted by its file handler, which
+        // runs only the plugins with the formatter on.
+        if !matches!(state.file_source, DocumentFileSource::Plugin(_))
+            && crate::file_handlers::plugin::only_additive_plugins_format(
+                &capabilities,
+                settings,
+                path.as_path(),
+                state.file_source,
+            )
+        {
+            return crate::file_handlers::plugin::format_after_builtin(
+                settings.effective_settings(),
+                path.as_path(),
+                state.file_source,
+                &state.parsed.send_node(&state.db).into_source_text(),
+            )
+            .map(|result| result.map(|code| (code, true)));
+        }
         let embedded_nodes: Vec<_> = state.iter_snippets().collect();
         let printed = if embedded_nodes.is_empty() {
             format(
                 path,
                 &state.file_source,
                 state.parsed.clone(),
-                &settings,
+                settings,
                 state.db.clone(),
             )?
         } else {
@@ -1920,13 +1934,27 @@ impl WorkspaceServerWithDb<'_> {
                 path,
                 &state.file_source,
                 state.parsed.clone(),
-                &settings,
+                settings,
                 embedded_nodes,
                 state.db.clone(),
             )?
         };
 
-        Ok(Some(printed.into_code()))
+        let code = printed.into_code();
+        #[cfg(feature = "language_plugin")]
+        if let Some(formatted) = crate::file_handlers::plugin::format_after_builtin(
+            settings.effective_settings(),
+            path.as_path(),
+            state.file_source,
+            &code,
+        )? {
+            return Ok(Some((formatted, true)));
+        }
+        #[cfg(feature = "language_plugin")]
+        let from_plugin = matches!(state.file_source, DocumentFileSource::Plugin(_));
+        #[cfg(not(feature = "language_plugin"))]
+        let from_plugin = false;
+        Ok(Some((code, from_plugin)))
     }
 
     fn pull_diagnostics_for_state(
@@ -4002,6 +4030,9 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             normalize_css_globals(&mut configuration, &base);
         }
 
+        if configuration.overrides.is_none() {
+            settings.override_settings.patterns.clear();
+        }
         #[cfg(feature = "lang_html")]
         if configuration.html.is_none() {
             settings.experimental_full_html_support = None;
@@ -4691,7 +4722,8 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             let mut output = None;
             if should_format
                 && write
-                && let Some(formatted) = self.format_file_state(project_key, &path, &state, true)?
+                && let Some((formatted, from_plugin)) =
+                    self.format_file_state(&settings_handle, &path, &state, true)?
             {
                 let file_source = state.file_source;
                 let input = fixed_source.as_deref().unwrap_or(source);
@@ -4701,6 +4733,7 @@ impl Workspace for WorkspaceServerWithDb<'_> {
                 if categories.is_lint()
                     || categories.is_assist()
                     || state.can_have_parse_diagnostics_after_formatting()
+                    || (from_plugin && formatted != input)
                 {
                     state = self.parse_process_file_state(
                         &path,
@@ -5167,28 +5200,65 @@ impl Workspace for WorkspaceServerWithDb<'_> {
         let settings =
             self.settings_handle_with_query(&settings, EditorFeatures::default(), query_context);
 
-        if !embedded_nodes.is_empty() {
+        #[cfg(feature = "language_plugin")]
+        // A plugin language file is formatted by its file handler, which
+        // runs only the plugins with the formatter on.
+        if !matches!(document_file_source, DocumentFileSource::Plugin(_))
+            && crate::file_handlers::plugin::only_additive_plugins_format(
+                &capabilities,
+                &settings,
+                path.as_path(),
+                document_file_source,
+            )
+        {
+            let code = parse.text(&*workspace_db).to_string();
+            let formatted = crate::file_handlers::plugin::format_after_builtin(
+                settings.effective_settings(),
+                path.as_path(),
+                document_file_source,
+                &code,
+            )?;
+            return Ok(Printed::new(
+                formatted.unwrap_or(code),
+                None,
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+
+        let printed = if embedded_nodes.is_empty() {
+            format(
+                &path,
+                &document_file_source,
+                parse.into(),
+                &settings,
+                workspace_db.into_untracked_db(),
+            )?
+        } else {
             let format_embedded = format_embedded.ok_or_else(self.build_capability_error(&path))?;
             let embedded_nodes = embedded_nodes
                 .into_iter()
                 .map(ParsedSnippetOrigin::Workspace)
                 .collect();
-            return format_embedded(
+            format_embedded(
                 &path,
                 &document_file_source,
                 parse.into(),
                 &settings,
                 embedded_nodes,
                 workspace_db.into_untracked_db(),
-            );
+            )?
+        };
+        #[cfg(feature = "language_plugin")]
+        if let Some(formatted) = crate::file_handlers::plugin::format_after_builtin(
+            settings.effective_settings(),
+            path.as_path(),
+            document_file_source,
+            printed.as_code(),
+        )? {
+            return Ok(Printed::new(formatted, None, Vec::new(), Vec::new()));
         }
-        format(
-            &path,
-            &document_file_source,
-            parse.into(),
-            &settings,
-            workspace_db.into_untracked_db(),
-        )
+        Ok(printed)
     }
 
     #[instrument(level = "debug", skip(self, params))]
@@ -5199,6 +5269,8 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             range,
             inline_config,
         } = params;
+        #[cfg(feature = "language_plugin")]
+        let file_inline_config = inline_config.clone();
         self.associate_virtual_document_with_project(project_key, &path)?;
         let workspace_db = self.get_db();
         let (_, settings, query_context) = self
@@ -5209,10 +5281,6 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             &path,
             effective_settings.experimental_full_html_support_enabled(),
         );
-        let format_range = capabilities
-            .formatter
-            .format_range
-            .ok_or_else(self.build_capability_error(&path))?;
         let parse = self.get_parse_for_project(project_key, &path)?;
         if !effective_settings.format_with_errors_enabled_for_this_file_path(path.as_path())
             && parse.has_errors(&*workspace_db)
@@ -5225,6 +5293,24 @@ impl Workspace for WorkspaceServerWithDb<'_> {
         );
         let settings =
             self.settings_handle_with_query(&settings, EditorFeatures::default(), query_context);
+        // Only additive plugins format the file, and they format whole files.
+        #[cfg(feature = "language_plugin")]
+        if crate::file_handlers::plugin::only_additive_plugins_format(
+            &capabilities,
+            &settings,
+            path.as_path(),
+            document_file_source,
+        ) {
+            return self.format_file(FormatFileParams {
+                project_key,
+                path,
+                inline_config: file_inline_config,
+            });
+        }
+        let format_range = capabilities
+            .formatter
+            .format_range
+            .ok_or_else(self.build_capability_error(&path))?;
         format_range(
             &path,
             &document_file_source,
@@ -5253,11 +5339,6 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             &path,
             effective_settings.experimental_full_html_support_enabled(),
         );
-        let format_on_type = capabilities
-            .formatter
-            .format_on_type
-            .ok_or_else(self.build_capability_error(&path))?;
-
         let parse = self.get_parse_for_project(project_key, &path)?;
         if !effective_settings.format_with_errors_enabled_for_this_file_path(path.as_path())
             && parse.has_errors(&*workspace_db)
@@ -5270,6 +5351,20 @@ impl Workspace for WorkspaceServerWithDb<'_> {
         );
         let settings =
             self.settings_handle_with_query(&settings, EditorFeatures::default(), query_context);
+        // Only additive plugins format the file, and they format whole files.
+        #[cfg(feature = "language_plugin")]
+        if crate::file_handlers::plugin::only_additive_plugins_format(
+            &capabilities,
+            &settings,
+            path.as_path(),
+            document_file_source,
+        ) {
+            return Ok(crate::file_handlers::format_on_type_noop(offset));
+        }
+        let format_on_type = capabilities
+            .formatter
+            .format_on_type
+            .ok_or_else(self.build_capability_error(&path))?;
         format_on_type(
             &path,
             &document_file_source,
@@ -5340,8 +5435,11 @@ impl Workspace for WorkspaceServerWithDb<'_> {
                 &settings_handle,
                 settings.experimental_full_html_support_enabled(),
             )?;
-            self.format_file_state(project_key, &path, &state, false)?
-                .unwrap_or_else(|| state.parsed.send_node(&state.db).into_source_text())
+            self.format_file_state(&settings_handle, &path, &state, false)?
+                .map_or_else(
+                    || state.parsed.send_node(&state.db).into_source_text(),
+                    |(code, _)| code,
+                )
         } else {
             fixed_source
         };

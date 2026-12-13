@@ -1,0 +1,61 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome format --write '<TEMP_DIR>/format_write_checks_new_syntax_errors_in_clean_javascript/a.js'
+```
+
+## `biome.json`
+
+```json
+{ "plugins": ["./additive.wasm"] }
+```
+
+## `a.js`
+
+```js
+const x = 1;
+const =
+
+```
+
+# Termination Message
+
+```block
+format ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Some errors were emitted while running checks.
+  
+
+
+```
+
+# Emitted Messages
+
+```block
+a.js:2:7 parse ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Expected an identifier, an array pattern, or an object pattern but instead found '='.
+  
+    1 │ const x = 1;
+  > 2 │ const =
+      │       ^
+    3 │ 
+  
+  i Expected an identifier, an array pattern, or an object pattern here.
+  
+    1 │ const x = 1;
+  > 2 │ const =
+      │       ^
+    3 │ 
+  
+
+```
+
+```block
+Formatted 1 file in <TIME>. Fixed 1 file.
+Found 1 error.
+```

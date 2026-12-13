@@ -251,6 +251,26 @@ fn guest_with_query_language(key: &str, extensions: &[&str], query: &str) -> Vec
     guest.bytes()
 }
 
+/// A plugin without the lint extension whose `format` appends `suffix`.
+fn suffix_guest(key: &str, extensions: &[&str], additive: bool, suffix: &str) -> Vec<u8> {
+    let mut guest = TestGuest::plain();
+    guest.add(
+        "info",
+        format!(
+            r#"{{"name":"{key}","version":"1.0.0","configKey":"{key}","helpUrl":"","configSchemaUrl":""}}"#
+        )
+        .as_bytes(),
+    );
+    guest.add(
+        "matching",
+        serde_json::json!({ "fileExtensions": extensions, "fileNames": [], "additive": additive })
+            .to_string()
+            .as_bytes(),
+    );
+    guest.set_suffix(suffix.as_bytes());
+    guest.bytes()
+}
+
 #[test]
 fn further_languages_have_their_own_switches() {
     let fs = setup_with_config(
@@ -306,4 +326,170 @@ fn unknown_language_switch_is_an_error() {
 
     assert!(result.is_err(), "run_cli returned {result:?}");
     snapshot("unknown_language_switch_is_an_error", &fs, console, result);
+}
+
+/// As in dprint, the plugins that format a file run in the order of their
+/// entries, each on the output of the one before.
+#[test]
+fn additive_plugins_format_around_the_language_plugin() {
+    let fs = setup_with_config(
+        "additive_plugins_format_around_the_language_plugin",
+        r#"{ "plugins": ["./before.wasm", "./main.wasm", "./after.wasm"] }"#,
+        &[
+            (
+                "before.wasm",
+                suffix_guest("clibefore", &["cliadd"], true, "[before]"),
+            ),
+            (
+                "main.wasm",
+                suffix_guest("cliaddmain", &["cliadd"], false, "[main]"),
+            ),
+            (
+                "after.wasm",
+                suffix_guest("cliafter", &["cliadd"], true, "[after]"),
+            ),
+        ],
+        &[("a.cliadd", "a")],
+    );
+    let mut console = BufferConsole::default();
+    let result = run(&fs, &mut console, &["format", "--write", "a.cliadd"]);
+
+    assert!(result.is_ok(), "run_cli returned {result:?}");
+    assert_eq!(read(&fs, "a.cliadd"), "a[before][main][after]");
+    snapshot(
+        "additive_plugins_format_around_the_language_plugin",
+        &fs,
+        console,
+        result,
+    );
+}
+
+/// Additive plugins format a file in a built-in language after Biome does.
+#[test]
+fn additive_plugins_format_after_biome() {
+    let fs = setup_with_config(
+        "additive_plugins_format_after_biome",
+        r#"{ "plugins": ["./additive.wasm"] }"#,
+        &[(
+            "additive.wasm",
+            suffix_guest("clijsonadd", &["jsonc"], true, "// a\n"),
+        )],
+        &[("a.jsonc", "{ \"a\":1 }")],
+    );
+    let mut console = BufferConsole::default();
+    let result = run(&fs, &mut console, &["format", "--write", "a.jsonc"]);
+
+    assert!(result.is_ok(), "run_cli returned {result:?}");
+    assert_eq!(read(&fs, "a.jsonc"), "{ \"a\": 1 }\n// a\n");
+    snapshot("additive_plugins_format_after_biome", &fs, console, result);
+}
+
+/// dprint formats a file that only additive plugins match with each of them.
+#[test]
+fn additive_plugins_format_files_no_language_claims() {
+    let fs = setup_with_config(
+        "additive_plugins_format_files_no_language_claims",
+        r#"{ "plugins": ["./first.wasm", "./second.wasm"] }"#,
+        &[
+            (
+                "first.wasm",
+                suffix_guest("clifirst", &["clionly"], true, "[first]"),
+            ),
+            (
+                "second.wasm",
+                suffix_guest("clisecond", &["clionly"], true, "[second]"),
+            ),
+        ],
+        &[("a.clionly", "a")],
+    );
+    let mut console = BufferConsole::default();
+    let result = run(&fs, &mut console, &["format", "--write", "a.clionly"]);
+
+    assert!(result.is_ok(), "run_cli returned {result:?}");
+    assert_eq!(read(&fs, "a.clionly"), "a[first][second]");
+    snapshot(
+        "additive_plugins_format_files_no_language_claims",
+        &fs,
+        console,
+        result,
+    );
+}
+
+/// The diagnostics of a file that `format --write` changed are about the
+/// written code, so a syntax error that an additive plugin adds is shown
+/// there.
+#[test]
+fn format_write_reports_errors_in_the_written_code() {
+    let fs = setup_with_config(
+        "format_write_reports_errors_in_the_written_code",
+        r#"{ "plugins": ["./additive.wasm"] }"#,
+        &[(
+            "additive.wasm",
+            suffix_guest("clijsonbreak", &["json"], true, "// a\n"),
+        )],
+        &[("a.json", "{ \"a\":1 }")],
+    );
+    let mut console = BufferConsole::default();
+    let result = run(&fs, &mut console, &["format", "--write", "a.json"]);
+
+    assert!(result.is_err(), "run_cli returned {result:?}");
+    assert_eq!(read(&fs, "a.json"), "{ \"a\": 1 }\n// a\n");
+    snapshot(
+        "format_write_reports_errors_in_the_written_code",
+        &fs,
+        console,
+        result,
+    );
+}
+
+/// With Biome's formatter off, an additive plugin whose formatter is on
+/// still formats a file of a built-in language, from its code as it is.
+#[test]
+fn additive_plugins_format_when_biome_formatter_is_off() {
+    let fs = setup_with_config(
+        "additive_plugins_format_when_biome_formatter_is_off",
+        r#"{
+  "formatter": { "enabled": false },
+  "plugins": [{ "path": "./additive.wasm", "formatter": { "enabled": true } }]
+}"#,
+        &[(
+            "additive.wasm",
+            suffix_guest("clioffadd", &["jsonc"], true, "// a\n"),
+        )],
+        &[("a.jsonc", "{ \"a\":1 }\n")],
+    );
+    let mut console = BufferConsole::default();
+    let result = run(&fs, &mut console, &["format", "--write", "a.jsonc"]);
+
+    assert!(result.is_ok(), "run_cli returned {result:?}");
+    assert_eq!(read(&fs, "a.jsonc"), "{ \"a\":1 }\n// a\n");
+    snapshot(
+        "additive_plugins_format_when_biome_formatter_is_off",
+        &fs,
+        console,
+        result,
+    );
+}
+
+#[test]
+fn format_write_checks_new_syntax_errors_in_clean_javascript() {
+    let fs = setup_with_config(
+        "format_write_checks_new_syntax_errors_in_clean_javascript",
+        r#"{ "plugins": ["./additive.wasm"] }"#,
+        &[(
+            "additive.wasm",
+            suffix_guest("clijsbreak", &["js"], true, "const =\n"),
+        )],
+        &[("a.js", "const x = 1;\n")],
+    );
+    let mut console = BufferConsole::default();
+    let result = run(&fs, &mut console, &["format", "--write", "a.js"]);
+    assert!(read(&fs, "a.js").contains("const ="));
+    assert!(result.is_err(), "run_cli returned {result:?}");
+    snapshot(
+        "format_write_checks_new_syntax_errors_in_clean_javascript",
+        &fs,
+        console,
+        result,
+    );
 }

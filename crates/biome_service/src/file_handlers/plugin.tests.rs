@@ -186,6 +186,20 @@ impl Project {
             .unwrap();
     }
 
+    fn open_editor(&self, path: &str, input: &str, inline_config: Option<Box<Configuration>>) {
+        self.workspace
+            .open_file(OpenFileParams {
+                project_key: self.project_key,
+                path: BiomePath::new(path),
+                content: FileContent::from_client(input),
+                document_file_source: None,
+                persist_node_cache: true,
+                inline_config,
+                editor_features: None,
+            })
+            .unwrap();
+    }
+
     fn format(&self, path: &str) -> Result<String, crate::WorkspaceError> {
         self.workspace
             .format_file(FormatFileParams {
@@ -543,6 +557,29 @@ fn local_exact_names_take_priority_over_previous_project_claims() {
     assert_eq!(second.format(path).unwrap(), "abc[exact]");
 }
 
+#[test]
+fn additive_formatters_follow_configuration_order() {
+    for (paths, expected) in [
+        (["./main.wasm", "./add.wasm"], "abc\n[add]"),
+        (["./add.wasm", "./main.wasm"], "abc[add]\n"),
+    ] {
+        let project = project_with_modules(
+            &[
+                ("/project/main.wasm", &keyed_guest("svcaddmain", "svcadd")),
+                (
+                    "/project/add.wasm",
+                    &additive_guest("svcaddon", "svcadd", "[add]"),
+                ),
+            ],
+            &[("/project/a.svcadd", "abc")],
+            plugins(&paths),
+        )
+        .unwrap();
+        project.open("/project/a.svcadd");
+        assert_eq!(project.format("/project/a.svcadd").unwrap(), expected);
+    }
+}
+
 /// A language switch without `enabled` leaves the entry switch in force.
 #[test]
 fn a_language_switch_without_a_value_keeps_the_entry_switch() {
@@ -591,6 +628,77 @@ fn plugins(paths: &[&str]) -> Configuration {
         )),
         ..Default::default()
     }
+}
+
+/// The workspace's `format_file`, which editors use, runs additive plugins
+/// after Biome's formatter.
+#[test]
+fn format_file_runs_additive_plugins_after_biome() {
+    let project = project_with_modules(
+        &[(
+            "/project/additive.wasm",
+            &additive_guest("svcjsonadd", "jsonc", "// a\n"),
+        )],
+        &[("/project/a.jsonc", "{ \"a\":1 }")],
+        plugins(&["./additive.wasm"]),
+    )
+    .unwrap();
+    project.open("/project/a.jsonc");
+    assert_eq!(
+        project.format("/project/a.jsonc").unwrap(),
+        "{ \"a\": 1 }\n// a\n"
+    );
+}
+
+#[test]
+fn additive_plugins_skip_mixed_case_component_scripts() {
+    let path = "/project/App.VuE";
+    let project = project_with_modules(
+        &[(
+            "/project/additive.wasm",
+            &additive_guest("svcvueadd", "vue", "// appended\n"),
+        )],
+        &[(path, "<script>\nconst x=1\n</script>\n<p>Hello</p>")],
+        plugins(&["./additive.wasm"]),
+    )
+    .unwrap();
+    project.open(path);
+    assert_eq!(project.format(path).unwrap(), "const x = 1;\n");
+}
+
+/// A file that only additive plugins match is formatted by those whose
+/// formatter is on, even when the first of them has it off.
+#[test]
+fn an_additive_plugin_with_its_formatter_off_leaves_the_file_to_the_others() {
+    let project = project_with_modules(
+        &[
+            (
+                "/project/first.wasm",
+                &additive_guest("svcofffirst", "svcoff2", "[first]"),
+            ),
+            (
+                "/project/second.wasm",
+                &additive_guest("svcoffsecond", "svcoff2", "[second]"),
+            ),
+        ],
+        &[("/project/a.svcoff2", "abc")],
+        Configuration {
+            plugins: Some(Plugins(vec![
+                PluginConfiguration::PathWithOptions(PluginWithOptions {
+                    path: "./first.wasm".to_string(),
+                    formatter: Some(PluginToolSwitch {
+                        enabled: Some(false),
+                    }),
+                    ..Default::default()
+                }),
+                PluginConfiguration::Path("./second.wasm".to_string()),
+            ])),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    project.open("/project/a.svcoff2");
+    assert_eq!(project.format("/project/a.svcoff2").unwrap(), "abc[second]");
 }
 
 /// A claimed extension may start with a dot, as in the registry.
@@ -804,6 +912,149 @@ fn global_keys_reach_the_plugin_as_options() {
     );
 }
 
+/// Additive plugins follow the same switches as the plugin of the file: with
+/// the top-level formatter off, only the one whose own switch is on runs.
+#[test]
+fn additive_plugins_follow_their_formatter_switches() {
+    let switched_on = |path: &str| {
+        PluginConfiguration::PathWithOptions(PluginWithOptions {
+            path: path.to_string(),
+            formatter: Some(PluginToolSwitch {
+                enabled: Some(true),
+            }),
+            ..Default::default()
+        })
+    };
+    let project = project_with_modules(
+        &[
+            ("/project/main.wasm", &keyed_guest("svcswmain", "svcsw")),
+            (
+                "/project/on.wasm",
+                &additive_guest("svcswon", "svcsw", "[on]"),
+            ),
+            (
+                "/project/off.wasm",
+                &additive_guest("svcswoff", "svcsw", "[off]"),
+            ),
+        ],
+        &[("/project/a.svcsw", "abc")],
+        Configuration {
+            plugins: Some(Plugins(vec![
+                switched_on("./main.wasm"),
+                switched_on("./on.wasm"),
+                PluginConfiguration::Path("./off.wasm".to_string()),
+            ])),
+            formatter: Some(biome_configuration::FormatterConfiguration {
+                enabled: Some(false.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    project.open("/project/a.svcsw");
+    assert_eq!(project.format("/project/a.svcsw").unwrap(), "abc\n[on]");
+}
+
+/// With the formatter of a file's language off, the additive plugins whose
+/// formatter is on still format the file, from its code as it is.
+#[test]
+fn additive_plugins_format_when_the_language_formatter_is_off() {
+    let switched_on = |path: &str| {
+        PluginConfiguration::PathWithOptions(PluginWithOptions {
+            path: path.to_string(),
+            formatter: Some(PluginToolSwitch {
+                enabled: Some(true),
+            }),
+            ..Default::default()
+        })
+    };
+    // The owner formats ranges, and fails when it does.
+    let mut main = keyed_guest("svcoffmain", "svcoffown");
+    main.add(
+        "info",
+        br#"{"name":"test-plugin","version":"1.0.0","configKey":"svcoffmain","helpUrl":"","configSchemaUrl":"","supportsRangeFormatting":true}"#,
+    );
+    main.set_range_formatting();
+    let project = project_with_modules(
+        &[
+            ("/project/main.wasm", &main),
+            (
+                "/project/json.wasm",
+                &additive_guest("svcjsonadd", "jsonc", "// a\n"),
+            ),
+            (
+                "/project/yaml.wasm",
+                &additive_guest("svcoffyaml", "yaml", "# a\n"),
+            ),
+            (
+                "/project/own.wasm",
+                &additive_guest("svcoffadd", "svcoffown", "[add]"),
+            ),
+        ],
+        &[
+            ("/project/a.jsonc", "{ \"a\":1 }\n"),
+            ("/project/b.svcoffown", "abc"),
+            ("/project/c.yaml", "a:   1\n"),
+        ],
+        Configuration {
+            plugins: Some(Plugins(vec![
+                PluginConfiguration::Path("./main.wasm".to_string()),
+                switched_on("./json.wasm"),
+                switched_on("./yaml.wasm"),
+                switched_on("./own.wasm"),
+            ])),
+            formatter: Some(biome_configuration::FormatterConfiguration {
+                enabled: Some(false.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    project.open("/project/a.jsonc");
+    project.open("/project/b.svcoffown");
+    assert!(project.formats("/project/a.jsonc"));
+    assert_eq!(
+        project.format("/project/a.jsonc").unwrap(),
+        "{ \"a\":1 }\n// a\n"
+    );
+    assert_eq!(project.format("/project/b.svcoffown").unwrap(), "abc[add]");
+    // Range formatting formats the whole file with the additive plugins
+    // alone, and formatting on type leaves the file as it is.
+    let range = |path: &str| {
+        project
+            .workspace
+            .format_range(crate::workspace::FormatRangeParams {
+                project_key: project.project_key,
+                path: BiomePath::new(path),
+                range: biome_rowan::TextRange::new(0.into(), 1.into()),
+                inline_config: None,
+            })
+            .unwrap()
+            .into_code()
+    };
+    assert_eq!(range("/project/a.jsonc"), "{ \"a\":1 }\n// a\n");
+    assert_eq!(range("/project/b.svcoffown"), "abc[add]");
+    // YAML has no range formatter, which additive plugins don't need.
+    project.open("/project/c.yaml");
+    assert_eq!(range("/project/c.yaml"), "a:   1\n# a\n");
+    // Additive plugins don't format on type, so neither does a file that
+    // only they format, whether its language formats on type or not.
+    for path in ["/project/a.jsonc", "/project/c.yaml"] {
+        let on_type = project
+            .workspace
+            .format_on_type(crate::workspace::FormatOnTypeParams {
+                project_key: project.project_key,
+                path: BiomePath::new(path),
+                offset: 1.into(),
+                inline_config: None,
+            })
+            .unwrap();
+        assert_eq!(on_type.as_code(), "", "{path}");
+    }
+}
+
 #[test]
 fn rejected_duplicate_plugin_does_not_register_its_other_languages() {
     let first = lint_guest("svcdupfirst");
@@ -836,9 +1087,38 @@ fn rejected_duplicate_plugin_does_not_register_its_other_languages() {
 }
 
 #[test]
-fn additive_plugins_do_not_claim_a_language() {
-    let guest = additive_guest("svcadd", "svcadd", "suffix");
-    assert!(project(&guest, &[], entry()).is_err());
+fn editor_settings_enable_a_plugin_owned_formatter() {
+    let path = "/project/a.svcplain";
+    let formatter = |enabled: bool| {
+        Some(biome_configuration::FormatterConfiguration {
+            enabled: Some(enabled.into()),
+            ..Default::default()
+        })
+    };
+    let guest = keyed_guest("svcPlain", "svcplain");
+    let project = project_with(
+        &guest,
+        &[],
+        Configuration {
+            formatter: formatter(false),
+            ..plugins(&["./plugin.wasm"])
+        },
+    )
+    .unwrap();
+    let inline_config = Some(Box::new(Configuration {
+        formatter: formatter(true),
+        ..Default::default()
+    }));
+    project.open_editor(path, "abc", inline_config.clone());
+    let printed = project
+        .workspace
+        .format_file(FormatFileParams {
+            project_key: project.project_key,
+            path: BiomePath::new(path),
+            inline_config,
+        })
+        .unwrap();
+    assert_eq!(printed.as_code(), "abc\n");
 }
 
 #[test]
@@ -857,4 +1137,97 @@ fn syntax_diagnostics_do_not_require_lint_rules() {
     let project = project(&guest, &[(path, "abc")], entry()).unwrap();
     project.open(path);
     assert_eq!(project.diagnostics(path).len(), 1);
+}
+
+#[test]
+fn an_override_can_enable_the_only_additive_formatter() {
+    let path = "/project/generated/a.svcoff2";
+    let guest = additive_guest("svcofffirst", "svcoff2", "[first]");
+    let mut configuration = Configuration {
+        plugins: Some(Plugins(vec![PluginConfiguration::PathWithOptions(
+            PluginWithOptions {
+                formatter: Some(PluginToolSwitch {
+                    enabled: Some(false),
+                }),
+                ..entry()
+            },
+        )])),
+        overrides: Some(Overrides(vec![OverridePattern {
+            includes: Some(OverrideGlobs::Globs(Box::new([
+                biome_glob::NormalizedGlob::from_str("generated/**").unwrap(),
+            ]))),
+            formatter: Some(OverrideFormatterConfiguration {
+                enabled: Some(true.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }])),
+        ..Default::default()
+    };
+    let project = project_with(&guest, &[(path, "abc")], configuration.clone()).unwrap();
+    project.open(path);
+    assert!(project.formats(path));
+    assert_eq!(project.format(path).unwrap(), "abc[first]");
+    configuration.overrides = None;
+    project
+        .workspace
+        .update_settings(UpdateSettingsParams {
+            project_key: project.project_key,
+            configuration,
+            workspace_directory: Some(BiomePath::new("/project")),
+            extended_configurations: Default::default(),
+            module_graph_resolution_kind: ModuleGraphResolutionKind::None,
+        })
+        .unwrap();
+    assert!(!project.formats(path));
+}
+
+#[test]
+fn inline_formatter_options_reach_whole_file_and_range_calls() {
+    let path = "/project/a.svcplain";
+    let mut guest = keyed_guest("svcPlain", "svcplain");
+    guest.add("info", br#"{"name":"test-plugin","version":"1.0.0","configKey":"svcPlain","helpUrl":"","configSchemaUrl":"","supportsRangeFormatting":true}"#);
+    guest.set_range_formatting();
+    let config = |width: u16| Configuration {
+        formatter: Some(biome_configuration::FormatterConfiguration {
+            line_width: Some(biome_formatter::LineWidth::try_from(width).unwrap()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let project = project_with(
+        &guest,
+        &[],
+        Configuration {
+            plugins: plugins(&["./plugin.wasm"]).plugins,
+            ..config(80)
+        },
+    )
+    .unwrap();
+    let inline_config = Some(Box::new(config(100)));
+    project.open_editor(path, "?abc", inline_config.clone());
+    let whole = project
+        .workspace
+        .format_file(FormatFileParams {
+            project_key: project.project_key,
+            path: BiomePath::new(path),
+            inline_config: inline_config.clone(),
+        })
+        .unwrap();
+    let range = project
+        .workspace
+        .format_range(crate::workspace::FormatRangeParams {
+            project_key: project.project_key,
+            path: BiomePath::new(path),
+            range: biome_rowan::TextRange::new(0.into(), 1.into()),
+            inline_config,
+        })
+        .unwrap();
+    for output in [whole, range] {
+        assert_eq!(
+            output.as_code().lines().nth(1),
+            Some(r#"{"lineWidth":100}"#),
+            "{output:?}"
+        );
+    }
 }

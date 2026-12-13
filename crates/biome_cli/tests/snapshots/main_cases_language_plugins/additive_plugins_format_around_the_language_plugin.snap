@@ -1,0 +1,27 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome format --write '<TEMP_DIR>/additive_plugins_format_around_the_language_plugin/a.cliadd'
+```
+
+## `biome.json`
+
+```json
+{ "plugins": ["./before.wasm", "./main.wasm", "./after.wasm"] }
+```
+
+## `a.cliadd`
+
+```cliadd
+a[before][main][after]
+```
+
+# Emitted Messages
+
+```block
+Formatted 1 file in <TIME>. Fixed 1 file.
+```
