@@ -35,6 +35,7 @@ invalid.js:1:7 parse ━━━━━━━━━━━━━━━━━━━�
   
   > 1 │ while ) {}
       │       ^
+    2 │ 
   
   i Remove )
   

@@ -75,6 +75,11 @@ impl ProcessFile for FormatProcessFile {
             .collect();
         let content = if diagnostics.is_empty() {
             String::new()
+        } else if execution.requires_write_access()
+            && let Some(output) = &output
+        {
+            // The diagnostics of a written file are about its formatted code.
+            output.clone()
         } else {
             workspace_file.input()?
         };
