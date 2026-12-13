@@ -43,21 +43,21 @@ format ━━━━━━━━━━━━━━━━━━━━━━━━�
 # Emitted Messages
 
 ```block
-file.astro:2:23 parse ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+file.astro:2:26 parse ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
   × Expected a function body, or an expression but instead found ')'.
   
-    1 │ <div   >
+    1 │ <div>
   > 2 │ 	<p>{items.map((item) => )}</p>
-      │ 	                     ^
+      │ 	                        ^
     3 │ </div>
     4 │ 
   
   i Expected a function body, or an expression here.
   
-    1 │ <div   >
+    1 │ <div>
   > 2 │ 	<p>{items.map((item) => )}</p>
-      │ 	                     ^
+      │ 	                        ^
     3 │ </div>
     4 │ 
   
