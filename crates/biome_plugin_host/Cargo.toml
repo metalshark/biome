@@ -11,11 +11,20 @@ keywords.workspace   = true
 categories.workspace = true
 publish              = false
 
+[features]
+# A configurable WAT test plugin, for tests of code that embeds the host.
+testing = ["dep:wat"]
+
 [dependencies]
-wasmparser = { workspace = true }
+biome_plugin_types = { workspace = true }
+biome_rowan        = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+wasmparser         = { workspace = true }
+wat                = { workspace = true, optional = true }
 
 [dev-dependencies]
-wat = { workspace = true }
+biome_plugin_host = { path = ".", features = ["testing"] }
 
 [lints]
 workspace = true

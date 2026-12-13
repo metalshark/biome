@@ -1859,6 +1859,11 @@ dependencies = [
 name = "biome_plugin_host"
 version = "0.7.3"
 dependencies = [
+ "biome_plugin_host",
+ "biome_plugin_types",
+ "biome_rowan",
+ "serde",
+ "serde_json",
  "wasmparser 0.254.2",
  "wat",
 ]
@@ -1908,6 +1913,15 @@ dependencies = [
  "sha2",
  "tikv-jemallocator",
  "windows",
+]
+
+[[package]]
+name = "biome_plugin_types"
+version = "0.7.3"
+source = "git+https://github.com/metalshark/biome-plugin-sdk?rev=8a129251296c229e5bd5cf9436a41f5a97e9d7cb#8a129251296c229e5bd5cf9436a41f5a97e9d7cb"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
