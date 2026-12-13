@@ -90,13 +90,7 @@ pub(crate) enum Message {
         file_name: String,
         old: SharedSource,
         new: String,
-        diff_kind: DiffKind,
     },
-}
-
-#[derive(Debug)]
-pub(crate) enum DiffKind {
-    Format,
 }
 
 impl<D> From<D> for Message
@@ -444,7 +438,6 @@ impl<'ctx, 'app> WorkspaceFile<'ctx, 'app> {
                         None => shared_source(self.input()?),
                     },
                     new: output,
-                    diff_kind: DiffKind::Format,
                 })
             } else {
                 FileStatus::Unchanged
