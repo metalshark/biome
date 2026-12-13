@@ -1,0 +1,40 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome format '<TEMP_DIR>/unknown_language_switch_is_an_error/a.cliunk'
+```
+
+## `biome.json`
+
+```json
+{
+  "plugins": [
+    {
+      "path": "./plugin.wasm",
+      "languages": { "cliother": { "linter": { "enabled": false } } }
+    }
+  ]
+}
+```
+
+## `a.cliunk`
+
+```cliunk
+abc
+```
+
+# Termination Message
+
+```block
+plugin ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Error(s) during loading of plugins:
+    The language plugin <TEMP_DIR>/unknown_language_switch_is_an_error/plugin.wasm couldn't be loaded: "languages" names the language "cliother", which the plugin doesn't provide. Its languages are: cliunk, cliunk-query.
+  
+
+
+```

@@ -607,7 +607,15 @@ impl From<SnapshotPayload<'_>> for CliSnapshot {
         let mut cli_snapshot = Self::from_result(result);
         for (file, entry) in fs.files.read().iter() {
             let content = entry.lock();
-            let content = std::str::from_utf8(content.as_slice()).unwrap();
+            // Binary files, such as WebAssembly plugins, are listed by size.
+            let binary;
+            let content = match std::str::from_utf8(content.as_slice()) {
+                Ok(content) => content,
+                Err(_) => {
+                    binary = format!("<binary file, {} bytes>", content.len());
+                    binary.as_str()
+                }
+            };
 
             if file
                 .file_name()

@@ -28,6 +28,8 @@ mod indent_script_and_style;
 mod inspect_file;
 mod javascript;
 mod json_parsing;
+#[cfg(feature = "language_plugin")]
+mod language_plugins;
 mod linter_domains;
 mod linter_groups_plain;
 mod markdown;

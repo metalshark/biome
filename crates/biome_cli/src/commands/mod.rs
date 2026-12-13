@@ -947,7 +947,9 @@ pub(crate) fn print_diagnostics_from_workspace_result(
         // Explains why the rules that rely on frameworks don't report.
         let is_framework_notice =
             diagnostic.category() == Some(biome_diagnostics::category!("project/frameworks"));
-        if has_internal || has_errors || is_framework_notice {
+        let is_plugin_warning = diagnostic.severity() == Severity::Warning
+            && diagnostic.category() == Some(biome_diagnostics::category!("plugin"));
+        if has_internal || has_errors || is_framework_notice || is_plugin_warning {
             if diagnostic.tags().is_verbose() && verbose {
                 console.error(markup! {{PrintDiagnostic::verbose(diagnostic)}})
             } else {

@@ -14,8 +14,11 @@ publish              = false
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-docgen   = ["bpaf/docgen"]
-unstable = []
+docgen          = ["bpaf/docgen"]
+# Language plugins are experimental: like MDX, they stay out of release
+# builds until they are promoted.
+language_plugin = ["biome_service/language_plugin"]
+unstable        = []
 
 [[bin]]
 name = "biome"
@@ -101,6 +104,8 @@ biome_css_parser     = { path = "../biome_css_parser" }
 biome_js_formatter   = { path = "../biome_js_formatter" }
 biome_json_formatter = { path = "../biome_json_formatter" }
 biome_json_parser    = { path = "../biome_json_parser" }
+biome_plugin_host    = { path = "../biome_plugin_host", features = ["testing"] }
+biome_plugin_types   = { workspace = true }
 biome_service        = { path = "../biome_service", features = ["lang_mdx"] }
 directories          = { workspace = true }
 insta                = { workspace = true }

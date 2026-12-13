@@ -1,0 +1,44 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome format --write '<TEMP_DIR>/plugin_option_warnings_are_reported/a.cliwarn'
+```
+
+## `biome.json`
+
+```json
+{ "plugins": ["./plugin.wasm"] }
+```
+
+## `a.cliwarn`
+
+```cliwarn
+abc
+
+```
+
+# Emitted Messages
+
+```block
+plugin ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  ! The language plugin <TEMP_DIR>/plugin_option_warnings_are_reported/plugin.wasm reports at options.linter.rules.styl: Unknown key. Did you mean style? The accepted keys are: style, suspicious.
+  
+
+```
+
+```block
+plugin ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  ! The language plugin <TEMP_DIR>/plugin_option_warnings_are_reported/plugin.wasm reports at options.linter.rules.styl2: Unknown key. Did you mean style? The accepted keys are: style, suspicious.
+  
+
+```
+
+```block
+Formatted 1 file in <TIME>. Fixed 1 file.
+```

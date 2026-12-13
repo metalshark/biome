@@ -1,0 +1,35 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome format '<TEMP_DIR>/plugin_option_errors_stop_the_run/a.clioerr'
+```
+
+## `biome.json`
+
+```json
+{ "plugins": ["./plugin.wasm"] }
+```
+
+## `a.clioerr`
+
+```clioerr
+abc
+```
+
+# Termination Message
+
+```block
+plugin ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Error(s) during loading of plugins:
+    The language plugin <TEMP_DIR>/plugin_option_errors_stop_the_run/plugin.wasm reports at options.linter.rules.styl: Unknown key. Did you mean style? The accepted keys are: style, suspicious.
+    (warning) The language plugin <TEMP_DIR>/plugin_option_errors_stop_the_run/plugin.wasm reports at options.linter.rules.styl2: Unknown key. Did you mean style? The accepted keys are: style, suspicious.
+    The language plugin <TEMP_DIR>/plugin_option_errors_stop_the_run/plugin.wasm couldn't be loaded: its options have errors
+  
+
+
+```

@@ -1,0 +1,41 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome format --write '<TEMP_DIR>/further_languages_have_their_own_switches/a.climain' '<TEMP_DIR>/further_languages_have_their_own_switches/b.cliquery'
+```
+
+## `biome.json`
+
+```json
+{
+  "plugins": [
+    {
+      "path": "./plugin.wasm",
+      "languages": { "climain-query": { "formatter": { "enabled": false } } }
+    }
+  ]
+}
+```
+
+## `a.climain`
+
+```climain
+abc
+
+```
+
+## `b.cliquery`
+
+```cliquery
+def
+```
+
+# Emitted Messages
+
+```block
+Formatted 1 file in <TIME>. Fixed 1 file.
+```

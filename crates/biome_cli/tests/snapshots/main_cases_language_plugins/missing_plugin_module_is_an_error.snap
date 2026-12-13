@@ -1,0 +1,33 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome format a.txt
+```
+
+## `biome.json`
+
+```json
+{ "plugins": ["./missing.wasm"] }
+```
+
+## `a.txt`
+
+```txt
+abc
+```
+
+# Termination Message
+
+```block
+plugin ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Error(s) during loading of plugins:
+    Biome couldn't find the plugin file missing.wasm.
+  
+
+
+```

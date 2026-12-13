@@ -1,0 +1,42 @@
+---
+source: crates/biome_cli/tests/snap_test.rs
+expression: redactor(content)
+---
+## Command
+
+```shell
+biome format --write '<TEMP_DIR>/one_plugin_formats_every_extension_it_claims/a.clia' '<TEMP_DIR>/one_plugin_formats_every_extension_it_claims/b.clib' '<TEMP_DIR>/one_plugin_formats_every_extension_it_claims/CLIFILE'
+```
+
+## `biome.json`
+
+```json
+{ "plugins": ["./plugin.wasm"] }
+```
+
+## `CLIFILE`
+
+```CLIFILE
+ghi
+
+```
+
+## `a.clia`
+
+```clia
+abc
+
+```
+
+## `b.clib`
+
+```clib
+def
+
+```
+
+# Emitted Messages
+
+```block
+Formatted 3 files in <TIME>. Fixed 3 files.
+```
